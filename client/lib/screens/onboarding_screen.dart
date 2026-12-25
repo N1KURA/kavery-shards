@@ -1,0 +1,227 @@
+// Онбординг MVP-1 (ТЗ 4.1): 4 экрана — что это, безопасность, анонимность,
+// адрес сервера Shards. Адрес сохраняется в secure storage и применяется
+// сразу (перезапуск сессии); WS вычисляется автоматически.
+import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:geolocator/geolocator.dart';
+
+import '../main.dart';
+import '../services/server_config.dart';
+
+class OnboardingScreen extends StatefulWidget {
+  const OnboardingScreen({super.key});
+
+  @override
+  State<OnboardingScreen> createState() => _OnboardingScreenState();
+}
+
+class _OnboardingScreenState extends State<OnboardingScreen> {
+  final _controller = PageController();
+  final _serverCtl = TextEditingController();
+  int _page = 0;
+  bool _permissionsOk = false;
+  ServerConfig? _cfg;
+  String? _serverError;
+
+  static const _slides = <(String, String, IconData)>[
+    ('Осколки рядом', 'В пешеходных зонах появляются осколки блоков Kavery. Дойди по радару и подпиши аттестацию места — за неё начисляются монеты.', Icons.blur_on),
+    ('Безопасность', 'Осколки спавнятся только в безопасных пешеходных зонах. Смотри под ноги: предупреждение при приближении к дороге. Никаких карт — только радар и стрелка.', Icons.health_and_safety),
+    ('Анонимность', 'Мы не собираем личные данные — только анонимный идентификатор устройства. Координаты не хранятся дольше 24 часов.', Icons.shield),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    // Текущий действующий адрес (storage → dart-define → дефолт пилота).
+    ServerConfig.load().then((c) {
+      if (!mounted) return;
+      setState(() {
+        _cfg = c;
+        _serverCtl.text = c.httpUrl;
+      });
+    }).catchError((_) {
+      // secure storage недоступен (например, в widget-тестах) — поле пустое.
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _serverCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _requestPermissions() async {
+    final geo = await Geolocator.requestPermission();
+    setState(() => _permissionsOk = geo != LocationPermission.denied &&
+        geo != LocationPermission.deniedForever &&
+        geo != LocationPermission.unableToDetermine);
+  }
+
+  /// Сохранить адрес сервера (валидация + secure storage). false — ошибка ввода.
+  Future<bool> _saveServer() async {
+    final url = ServerConfig.normalizeHttp(_serverCtl.text);
+    if (url == null) {
+      setState(() => _serverError =
+          'Нужен адрес вида http://IP:8080 (или https://домен). ws:// не нужен — он вычисляется сам.');
+      return false;
+    }
+    await (_cfg ?? const ServerConfig('', '', '')).save(url);
+    return true;
+  }
+
+  /// Завершить онбординг: пометить пройденным и пересоздать сессию,
+  /// чтобы радар подключился к выбранному адресу (RestartWidget в main.dart).
+  Future<void> _finish() async {
+    const storage = FlutterSecureStorage();
+    await storage.write(key: 'shards.onboarded', value: '1');
+    if (!mounted) return;
+    RestartWidget.restartApp(context);
+  }
+
+  void _next() {
+    if (_page < _slides.length) {
+      _controller.nextPage(duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
+    }
+  }
+
+  /// Кнопка последнего слайда: сохранить сервер → разрешения → старт.
+  Future<void> _onLastButton() async {
+    if (!_permissionsOk) {
+      final saved = await _saveServer();
+      if (!saved && mounted) return; // ошибка адреса — не даём дальше
+      await _requestPermissions();
+      return;
+    }
+    final saved = await _saveServer();
+    if (!saved) return;
+    await _finish();
+  }
+
+  /// «Пропустить»: адрес не трогаем (действует сохранённый/дефолт).
+  Future<void> _skip() async {
+    const storage = FlutterSecureStorage();
+    await storage.write(key: 'shards.onboarded', value: '1');
+    if (!mounted) return;
+    RestartWidget.restartApp(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final last = _page == _slides.length; // слайд сервера — последний
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: PageView.builder(
+                controller: _controller,
+                itemCount: _slides.length + 1,
+                onPageChanged: (i) => setState(() {
+                  _page = i;
+                  if (i != _slides.length) _serverError = null;
+                }),
+                itemBuilder: (_, i) {
+                  if (i == _slides.length) {
+                    return _serverSlide(context);
+                  }
+                  final (title, body, icon) = _slides[i];
+                  return Padding(
+                    padding: const EdgeInsets.all(28),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(icon, size: 96, color: Theme.of(context).colorScheme.primary),
+                        const SizedBox(height: 24),
+                        Text(title, style: Theme.of(context).textTheme.headlineMedium),
+                        const SizedBox(height: 16),
+                        Text(body, textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.bodyLarge),
+                        const SizedBox(height: 16),
+                        // Часть соглашения ТЗ 4.1: предупреждение о безопасности пешехода.
+                        if (i == 1)
+                          const Text('Никогда не ищи осколки, двигаясь по проезжей части.',
+                              style: TextStyle(color: Colors.amberAccent)),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: List.generate(_slides.length + 1, (i) =>
+                  Container(width: 8, height: 8, margin: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(shape: BoxShape.circle,
+                          color: i == _page ? Colors.white : Colors.white24))),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(children: [
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    // Разрешение на последнем шаге (ТЗ 4.1: геолокация, уведомления).
+                    onPressed: last ? _onLastButton : _next,
+                    child: Text(last
+                        ? (_permissionsOk ? 'Начать' : 'Дать доступ к геолокации')
+                        : 'Далее'),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _skip,
+                  child: const Text('Пропустить'),
+                ),
+              ]),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Слайд «Сервер»: адрес REST-сервера Shards; WS считается сам.
+  Widget _serverSlide(BuildContext context) {
+    final cfg = _cfg;
+    return Padding(
+      padding: const EdgeInsets.all(28),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Icon(Icons.dns, size: 96, color: Theme.of(context).colorScheme.primary),
+          const SizedBox(height: 24),
+          Text('Сервер', textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.headlineMedium),
+          const SizedBox(height: 12),
+          Text('Куда подключаться за осколками. Достаточно адреса сервера: '
+              'WebSocket вычисляется сам (http→ws, https→wss, + /ws).',
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyLarge),
+          const SizedBox(height: 24),
+          TextField(
+            controller: _serverCtl,
+            keyboardType: TextInputType.url,
+            enableSuggestions: false,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: 'Адрес сервера Shards',
+              hintText: 'http://92.242.61.243:8080',
+              border: const OutlineInputBorder(),
+              errorText: _serverError,
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (cfg != null)
+            Text('Сейчас используется: ${cfg.httpUrl} (${cfg.source})\n'
+                'WS: ${cfg.wsUrl}',
+                textAlign: TextAlign.center,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: Colors.white54)),
+        ],
+      ),
+    );
+  }
+}
