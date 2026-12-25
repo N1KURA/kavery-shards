@@ -185,30 +185,30 @@ func (t *Tx) SignAndBuild(key *Key) (*SignedTx, error) {
 	}, nil
 }
 
-// writeJSONString — экранирование как serde_json: ", \\, управляющие символы;
-// не-ASCII остаётся UTF-8 без \\u-эскейпа. Для hex-полей и адресов строка
+// writeJSONString — экранирование как serde_json: ", \, управляющие символы;
+// не-ASCII остаётся UTF-8 без \u-эскейпа. Для hex-полей и адресов строка
 // сводится к простому обрамлению, но функция полная — на случай расширения.
 func writeJSONString(b *strings.Builder, s string) {
 	b.WriteByte('"')
 	for _, r := range s {
 		switch r {
 		case '"':
-			b.WriteString(`\\"`)
+			b.WriteString(`\"`)
 		case '\\':
-			b.WriteString(`\\\\`)
-		case '\\n':
-			b.WriteString(`\\n`)
-		case '\\r':
-			b.WriteString(`\\r`)
-		case '\\t':
-			b.WriteString(`\\t`)
-		case '\\b':
-			b.WriteString(`\\b`)
-		case '\\f':
-			b.WriteString(`\\f`)
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
 		default:
 			if r < 0x20 {
-				fmt.Fprintf(b, `\\u%04x`, r)
+				fmt.Fprintf(b, `\u%04x`, r)
 			} else {
 				b.WriteRune(r)
 			}
