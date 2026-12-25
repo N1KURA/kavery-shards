@@ -1,0 +1,128 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# Kavery Shards MVP-1 — CI.
+#   job server-checks: go vet + go test (модуль server/).
+#   job apk: flutter analyze + сборка APK прямо из client/ репозитория
+#            (без zip-архивов; недостающие файлы Android-обёртки дописывает
+#            flutter create, бинарники gradle-wrapper и иконки — часть шаблона).
+# APK появляется в Artifacts запуска (kavery-shards-apk) вместе с sha256.
+# Адрес сервера больше НЕ обязан быть вшит при сборке: он вводится в
+# онбординге/настройках приложения и хранится в secure_storage.
+# --dart-define=SHARDS_URL остаётся fallback-ом для сборки.
+# ═══════════════════════════════════════════════════════════════════════════
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      shards_url:
+        description: "Fallback-адрес сервера Shards в APK (можно менять в приложении)"
+        required: false
+        default: "http://92.242.61.243:8080"
+
+env:
+  SHARDS_URL_DEFAULT: "http://92.242.61.243:8080"
+
+jobs:
+  server-checks:
+    name: go vet + go test (server)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: server/go.sum
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
+
+  apk:
+    name: flutter analyze + APK (arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Реальный HTTP по IP телефона требует прав в манифесте — проверяем
+      # ДО сборки, чтобы сборка падала с понятной ошибкой, а не в поле.
+      - name: Проверка AndroidManifest (разрешения + cleartext)
+        working-directory: client
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          for P in INTERNET ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION; do
+            grep -q "android.permission.$P" "$M" || { echo "✗ нет android.permission.$P"; exit 1; }
+          done
+          grep -q 'android:usesCleartextTraffic="true"' "$M" || \
+            { echo "✗ нет android:usesCleartextTraffic=\"true\""; exit 1; }
+          echo "✓ Manifest OK: INTERNET + геолокация + cleartext (HTTP по IP)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android SDK (лицензии и компоненты)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Версии инструментов
+        run: flutter --version
+
+      - name: Зависимости Flutter
+        working-directory: client
+        run: flutter pub get
+
+      - name: flutter analyze (замечания не блокируют сборку MVP)
+        working-directory: client
+        run: flutter analyze || true
+
+      - name: Дописать недостающие файлы Android-обёртки
+        # В git не хранятся бинарники (gradle-wrapper.jar, иконки-шаблоны) —
+        # flutter create добавляет их из шаблона, свои файлы не трогает.
+        working-directory: client
+        run: flutter create --project-name kavery_shards --org app.kavery.shards --platforms android . --suppress-analytics
+
+      - name: Собрать APK (release, arm64; подпись debug-ключом — пилот)
+        working-directory: client
+        run: |
+          flutter build apk --release \
+            --target-platform android-arm64 \
+            --dart-define=SHARDS_URL="${{ inputs.shards_url || env.SHARDS_URL_DEFAULT }}" \
+            --suppress-analytics
+
+      - name: Имя артефакта + sha256
+        run: |
+          cp client/build/app/outputs/flutter-apk/app-release.apk kavery-shards.apk
+          sha256sum kavery-shards.apk | tee kavery-shards.apk.sha256
+          {
+            echo "## APK готов ✅"
+            echo ""
+            echo "- Артефакт **kavery-shards-apk** внизу этой страницы (APK + sha256)"
+            echo "- Fallback-адрес сервера в сборке: \`${{ inputs.shards_url || env.SHARDS_URL_DEFAULT }}\`"
+            echo "- Реальный адрес вводится в онбординге/настройках приложения и сохраняется на устройстве"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Выложить APK в артефакты запуска
+        uses: actions/upload-artifact@v4
+        with:
+          name: kavery-shards-apk
+          path: |
+            kavery-shards.apk
+            kavery-shards.apk.sha256
+          retention-days: 30
+          if-no-files-found: error
