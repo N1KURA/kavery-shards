@@ -1,0 +1,64 @@
+# Kavery Shards MVP-1 — инфраструктура (ТЗ v1.1, раздел 2: Docker Compose для MVP).
+# Запуск: docker compose up -d
+# Сервер Shards в dev-режиме (STORE=postgres, CACHE=redis, без узла Kavery).
+
+services:
+  postgres:
+    image: postgis/postgis:15-3.4
+    environment:
+      POSTGRES_DB: shards
+      POSTGRES_USER: shards
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shards-dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shards -d shards"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    build: ./server
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SHARDS_PORT: "8080"
+      STORE: postgres
+      DATABASE_URL: postgres://shards:${POSTGRES_PASSWORD:-shards-dev}@postgres:5432/shards
+      MIGRATE: "true"
+      CACHE: redis
+      REDIS_ADDR: redis:6379
+      JWT_SECRET: ${JWT_SECRET:?задайте JWT_SECRET (≥32 символов)}
+      SERVER_KEY_HEX: ${SERVER_KEY_HEX:-}
+      # ТЗ 3.7: два узла Kavery; без них батч-фиксация отключается.
+      KAVERY_NODES: ${KAVERY_NODES:-}
+      BATCH_INTERVAL: 1m
+      REWARD_NIT: "1000000"
+      PARTNER_MULT: "3.0"
+      # Dev-режим OSM: демо-парк вокруг центра (без osm2pgsql).
+      OSM_DEMO_CENTER: ${OSM_DEMO_CENTER:-55.75,37.61}
+    ports:
+      - "8080:8080"
+
+  # Узлы Kavery (n1/n2) запускаются владельцем вне compose (существующий контур
+  # валидаторов); подключение — через KAVERY_NODES=n1=http://n1:7000,n2=http://n2:7000.
+
+volumes:
+  pgdata:
