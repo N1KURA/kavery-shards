@@ -46,7 +46,7 @@ type Batcher struct {
 }
 
 // New — interval: 1 минута по ТЗ; maxPer: максимум аттестаций в пачке.
-func New(st store.Store, chain *chainclient.Client, pub Publisher, interval timeDuration, maxPer int) *Batcher {
+func New(st store.Store, chain *chainclient.Client, pub Publisher, interval time.Duration, maxPer int) *Batcher {
 	return &Batcher{store: st, chain: chain, pub: pub, interval: interval, maxPer: maxPer}
 }
 
