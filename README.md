@@ -1,0 +1,223 @@
+# Kavery Shards MVP-1 — реализация Этапов 0–1 (ТЗ v1.1)
+
+Реализация по ТЗ «Kavery Shards (OrbFind) — MVP-1» v1.1: серверный контур (Go),
+схема PostgreSQL/PostGIS, OSM-пайплайн, каркас Flutter-клиента и **проверенная
+live-интеграция с реальным узлом Kavery 1.5.11.12**.
+
+## Что сделано (по разделам ТЗ)
+
+| ТЗ | Реализация | Где |
+|---|---|---|
+| 3.1 Spawn Service | кольцо 150–500 м, OSM-фильтры, анти-кластер >200 м, nullifier-фильтр точки, скоринг (голодная/партнёрская зона, близость), топ-10, commit-reveal (seed_server/seed_server_hash/seed_final), TTL 10–15 мин, лимиты ≤3/игрок и ≤20/район·час, раскрытие seed после подписания | `server/internal/spawn/` |
+| 1.2/3.1/13 PostGIS-фильтр | pg-реализация OSMSource: `ST_Contains` по `osm_pedestrian_zones`, `ST_Intersects` по `osm_exclusions` (вода/ж/д/трасса/стройка/промзона/частные/военные), KNN + `ST_ClosestPoint` по `osm_footways`; fail-safe: ошибка БД = «исключено» | `server/internal/store/pg/osm.go` |
+| 3.2 Attestation Service | проверки по порядку: спавн активен/TTL → timestamp → ≤30 м → device attestation → sensor_trace (≥3 точек, dist ≤ 2 м/с·dt, датчики) → nullifier (серверный: H(сид игрока‖хеш точки), PG unique + Redis TTL 24 ч) → rate limit ≤6/ч ≤30/день → anti-fraud score | `server/internal/attestation/` |
+| 3.3 Auth Service | регистрация по device_id (UUID v4, валидация) + device attestation (фоллбек basic для APK вне Play), JWT access 15 мин / refresh 30 дней, повторная регистрация возвращает того же игрока | `server/internal/auth/` |
+| 3.4 User Service | GET /me, PATCH /me/settings (200–500 м), GET /me/attestations | `server/internal/api/handlers.go` |
+| 3.5 Anti-cheat | телепортация (>25 м/с), слишком гладкая траектория, нереалистичные датчики, много устройств с IP, флаги → репутация → теневой бан при ≥3 | `server/internal/anticheat/` |
+| 3.6 WebSocket | WSS /ws, JWT в handshake, события spawn:new/spawn:expired/spawn:claimed/balance:update/batch:included, лимит 10 сообщ/с | `server/internal/ws/` |
+| 3.7 Chain Client | REST к Kavery (два узла, переключение по правилу канона 1.5.11.12: высота → tip_hash), nonce из цепи (GET /api/nonce), self-Transfer с data, батч раз в минуту | `server/internal/chainclient/`, `server/internal/batcher/` |
+| 5 Модель данных | все таблицы ТЗ + OSM-слой + индексы; mem-реализация для dev/тестов, pgx для PostgreSQL | `migrations/0001_init.sql`, `server/internal/store/` |
+| 6 API | все эндпоинты ТЗ + /health + /metrics (Prometheus) | `server/internal/api/` |
+| 8 Минт (Этап 1.5) | НЕ реализован (по ТЗ — после выравнивания сети) | — |
+| 4 Flutter | онбординг (4 слайда: + адрес сервера), радар (CustomPainter, компас, тепло/холодно, TTL), подписание (этапы+отмена без штрафа), профиль (баланс, кооп-цель, настройки + адрес сервера, батчи цепи) | `client/lib/` |
+
+## Проверка (все зелёные)
+
+- `go vet ./...`, `gofmt`, **7 пакетов тестов**: контракт payload/подписи kaverytx
+  (байт-в-байт с tx.rs), гео, спавн (лимиты/commit-reveal детерминизм), аттестации
+  (все отказы ТЗ 3.2 по порядку), батчер (полный цикл с мок-узлом), WS (JWT, rate limit), e2e API.
+- **Live-интеграция с реальным узлом Kavery 1.5.11.12** (`server/live/`):
+  узел собран из исходников владельца, сервер Shards профинансирован родным
+  CLI, батч из 3 аттестаций ушёл `POST /api/tx` и **включён в блок 110**
+  (Меркл-корень 67b1eb6e…, tx cc92e667…, confirmations=1). Баланс self-transfer
+  не изменился, nonce+1 — экономика нейтральна.
+
+**Интеграционный тест безопасности спавна против живого PostGIS** (пункт 2 проверки): точка в воде/на трассе/в стройке → спавн отклонён; точка в парке → спавн в пешеходной зоне. Одной командой без ручной возни — `scripts/check_safety.sh` (macOS/Linux): сам поднимает PostGIS в Docker, запускает тест ВНУТРИ контейнера Go (ставить Go не нужно) и печатает итог простыми словами («парк — можно», «вода — нельзя»…). Свой район: передайте путь к `.osm.pbf`. Инструкция — README_USER.md, раздел 2.4. Ручной вариант:
+```bash
+docker compose up -d postgres   # PostGIS из postgis/postgis:15-3.4
+KAVERY_OSM_TEST_DSN="postgres://shards:shards-dev@localhost:5432/shards" go test ./internal/store/pg/ -run TestOSMSpawnSafety -v
+```
+
+**Headless E2E-сценарий пилота** (`server/e2e/e2e_test.go`):
+регистрация → WS → спавн в пешеходной зоне → аттестация (device+trace+nullifier) →
+WS `balance:update` → батч → tx в блок реального узла (сверка `GET /api/tx`) →
+WS `batch:included` → повторная подпись отклонена → **флаг античита `teleport`
+зафиксирован в профиле** после мгновенного прыжка координат.
+
+**Исправлено (сессия 25.12): событие `batch:included` теперь гарантируется и
+сверяется.** Раньше шаг 5 принимал любой уже включённый батч (в т.ч. от прошлого
+запуска) и выходил из ожидания мгновенно — на повторных прогонах событие не
+попадало в 5-секундное окно («5b. ВНИМАНИЕ: batch:included не пришёл»). Это была
+ошибка ТЕСТА, не WS-хаба. Теперь: шаг 3a фиксирует baseline (id последнего
+батча), шаг 5 ждёт только НОВЫЙ батч (окно 90 с, `KAVERY_E2E_BATCH_WAIT`), шаг 5b
+сверяет payload события с батчем шага 5 (batch_id+block_height, расхождение =
+FAIL), шаг 7 детерминирован (прыжок 270–700 м при dt=1 с). Доказательство: два
+запуска подряд на одном сервере — оба PASS, второй ждёт именно батч #2.
+
+Запуск (узел + сервер с коротким интервалом батчера):
+```bash
+# узел Kavery 1.5.11.12 (свежая цепь, один валидатор, адрес сервера профинансирован):
+kavery node --name n1 --api 127.0.0.1:17000 --p2p 127.0.0.1:17001 \
+  --key <hex32> --validators self --fresh --seal-interval 8 --alloc <SERVER_ADDR>=10
+# сервер (батчер каждые 15 с, демо-парк):
+BATCH_INTERVAL=15s OSM_DEMO_CENTER=55.75,37.61 SERVER_KEY_HEX=<hex32> \
+JWT_SECRET=<32+> KAVERY_NODES=n1=http://127.0.0.1:17000 go run ./cmd/shards
+# E2E (сервер не перезапускать между прогонами — это и есть регресс-проверка 5b):
+KAVERY_E2E_SERVER=http://127.0.0.1:8080 KAVERY_E2E_WS=ws://127.0.0.1:8080/ws \
+KAVERY_E2E_NODE=http://127.0.0.1:17000 go test ./e2e/ -v -count=1
+```
+Примечание: self-transfer сервера требует ненулевой баланс адреса — узел в
+свежей цепи финансирует его через `--alloc <SERVER_ADDR>=10` (или родным
+`kavery send`).
+
+**Доказательства live-теста** (протоколы и логи — в архиве пакета MVP-1,
+папка `evidence/`): полный вывод `go test ./live/ -v`, ответ реального узла
+`GET /api/tx/13481dc9…` (block_height=11, confirmations=8), декодированное
+data-поле с Меркл-корнем `7c3235…` (окно seq 1–3, count=3) и строки журнала
+узла о скреплении блоков.
+
+Live-тест поймал и зафиксировал **3 реальных расхождения контракта** (исправлены):
+1. k256 prehashes сообщение SHA256 перед ECDSA (`recover_from_msg`, crypto.rs:64) —
+   подписывать нужно SHA256(payload), не сырые байты.
+2. `from` обязан быть в payload ДО подписи (иначе узел восстанавливает другой адрес).
+3. Правило узла «сумма перевода должна быть больше 0» (node.rs:2363) — amount=1 нит.
+
+Контракт адресов Go↔Rust совпал байт-в-байт (0x + SHA256(несжатый pubkey)[12..32]).
+
+## Запуск
+
+### Пилот на VPS (92.242.61.243) — одной командой:
+```bash
+sudo ./scripts/deploy_vps.sh
+# соберёт server/, сгенерирует ключ, запустит systemd-юнит shards.service
+# на 0.0.0.0:8080 (KAVERY_NODES=http://92.242.61.243:7000, STORE=memory,
+# демо-парк OSM_DEMO_CENTER=55.75,37.61) и напечатает команду пополнения.
+```
+Правило узла «сумма > 0»: батч — самоперевод сервера на 1 нит (fee=0), поэтому
+адрес сервера пополняется на ≥1 нит родным CLI узла:
+```bash
+cd /opt/kavery-shards && ./kavery-keygen          # 1) SERVER_KEY_HEX + SERVER_ADDR
+kavery send --api http://92.242.61.243:7000 --key 1 \
+  --to 0xАДРЕС_СЕРВЕРА --amount 0.001 --fee 0    # 2) +1000 нит (0.001 KERY)
+sudo systemctl restart shards                     # 3) уже запущен — рестарт не обязателен
+```
+(--key 1 — встроенный dev-ключ узла с genesis-балансом; своим аккаунтом: `--key <hex32>`.
+Перезапуск не нужен: батчер ретраит раз в минуту. Проверка баланса:
+`curl http://92.242.61.243:7000/api/address/0x…`.)
+
+### Dev без внешних сервисов (все в памяти процесса):
+```bash
+cd server
+JWT_SECRET=$(head -c 32 /dev/urandom | base64 | tr -d '+/=')
+go run ./cmd/shards   # STORE=memory CACHE=memory, OSM_DEMO_CENTER для тестового парка
+curl localhost:8080/health
+```
+Демо-парк: `OSM_DEMO_CENTER="55.75,37.61"` — квадрат ~1 км с пешей сеткой.
+
+### Docker Compose (PostgreSQL+PostGIS, Redis, сервер):
+```bash
+JWT_SECRET=… docker compose up -d
+```
+
+### Ключ сервера Shards (не валидаторский, ТЗ 11.2):
+```bash
+go run ./cmd/kavery-keygen            # новый ключ: SERVER_KEY_HEX + SERVER_ADDR
+go run ./cmd/kavery-keygen <hex32>    # адрес по существующему seed
+```
+
+### Live-тест против узла Kavery:
+```bash
+# узел (из исходников владельца):
+kavery node --name n1 --key 1 --validators-exact <адрес_ключа_1> --api 127.0.0.1:17000
+# финансирование: kavery send --key 1 --to <SERVER_ADDR> --amount 0.001
+KAVERY_LIVE_URL=http://127.0.0.1:17000 KAVERY_LIVE_KEY=<SERVER_KEY_HEX> go test ./live/ -v
+```
+
+### Переменные окружения сервера
+`SHARDS_PORT` (8080), `STORE` (memory|postgres), `DATABASE_URL`, `MIGRATE`,
+`CACHE` (memory|redis), `REDIS_ADDR`, `JWT_SECRET` (≥32), `SERVER_KEY_HEX`,
+`KAVERY_NODES` (`n1=http://…:7000,n2=http://…:7000`), `BATCH_INTERVAL` (1m),
+`BATCH_MAX` (200), `REWARD_NIT` (1000000 = 1 монета), `PARTNER_MULT` (3.0),
+`OSM_DEMO_CENTER`.
+
+### Flutter-клиент
+`client/` — lib/ + pubspec + Android-обёртки (Gradle с ограничением -Xmx1G).
+**Адрес сервера вводится в приложении**: онбординг (слайд «Сервер») и
+Профиль → Настройки → «Сервер Shards»; хранится во flutter_secure_storage
+(`shards.server_url`), REST и WS ходят на него. WS-адрес вычисляется
+автоматически (http→ws, https→wss, + /ws). Приоритет источника:
+secure_storage → `--dart-define=SHARDS_URL` (fallback сборки) → дефолт
+`http://92.242.61.243:8080`. Смена адреса пересоздаёт сессию без
+переустановки (RestartWidget в main.dart). Сборка APK:
+```bash
+cd client && flutter pub get
+flutter build apk --release --target-platform android-arm64   # подпись debug-ключом — для пилота
+# fallback-адрес при сборке (не обязателен):
+# --dart-define=SHARDS_URL=http://IP:8080
+```
+Готовые пути сборки для владельца: **README_USER.md** (разделы 1–2):
+- GitHub Actions (`.github/workflows/build-apk.yml`): собирает APK прямо из
+  `client/` репозитория при пуше в main и по Run workflow (zip-архивы больше
+  не используются); APK + sha256 — в артефактах запуска;
+- локально: `scripts/build_apk.sh` (macOS/Linux) / `scripts/build_apk.bat`
+  (Windows) на машине с Flutter+Android SDK.
+
+AndroidManifest (`client/android/app/src/main/AndroidManifest.xml`):
+`INTERNET`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`,
+`android:usesCleartextTraffic="true"` (пилот идёт по http на голый IP;
+при переезде на https+домен вернуть false). CI проверяет эти строки
+grep-шагом ДО сборки.
+
+Компас работает БЕЗ flutter_compass/NDK: `lib/services/compass_service.dart`
+считает азимут из магнитометра + акселерометра (sensors_plus, формула
+SensorManager.getOrientation из AOSP: azimuth = atan2(R[1], R[4]), EMA-сглаживание,
+защита от магнитных помех). Стрелка радара живая. Возвращать flutter_compass
+НЕ требуется. Пакет `path_provider_android` запинен на 2.2.10
+(dependency_overrides) — версии 2.3+ тянут jni/CMake/NDK, которые не нужны.
+Push (FCM/APNs) — закомментированы в pubspec до google-services.json (ТЗ 4.2);
+MVP-1 доставляет события через WS.
+
+## Чего НЕТ (честно, по ТЗ 10)
+
+- Этап 1.5 (минт, TxKind::Reward) — после выравнивания сети n1/n2 (ТЗ 8).
+- Плей-интегрити серверная верификация (Integrity Verdict API) — заглушка basic.
+- Прогон `scripts/osm_import.sh` на РЕАЛЬНОМ городе и подключение KAVERY_NODES —
+  на инфраструктуре владельца; тест безопасности готов (см. ниже), нужен только
+  живой PostGIS из docker-compose.
+- iOS-обёртка (Android-обёртки сгенерированы, APK собирается), FCM/APNs,
+  Prometheus/Grafana/Sentry (Этап 4).
+
+## Ответы на открытые вопросы ТЗ (раздел 11)
+
+1. **Go или Node.js** — Go: сервер собран и протестирован на Go 1.22 (stdlib-роутер,
+   нулевые внешние HTTP-фреймворки; зависимости только pgx/go-redis/gorilla/jwt/secp256k1).
+2. **Ключ сервера** — отдельный адрес, НЕ валидаторский: подтверждено live-тестом
+   (адрес сервера 0xb84c… получил 1000 нит от пропозера, батч ушёл с него же).
+   `cmd/kavery-keygen` генерирует/показывает пару SERVER_KEY_HEX/SERVER_ADDR.
+3. **Район пилота** — решение владельца; критерий — полнота OSM в регионе
+   (скрипт scripts/osm_import.sh показывает счётчик зон/путей по городу).
+4. **Партнёр НКО** — вне технической части; зоны с reward_multiplier уже в модели (zones).
+5. **Правка ядра для минта после выравнивания сети** — подтверждено; до того
+   MVP-1 работает полностью без правок ядра (проверено live).
+
+## Структура
+```
+kavery-shards (репозиторий, ветка main)
+├── README.md                 ← этот файл
+├── README_USER.md            ← «Запуск за 5 шагов» + инструкции владельца
+├── .github/workflows/        ← CI: go vet/test + сборка APK из client/ (артефакт+sha256)
+├── docker-compose.yml        ← PostGIS + Redis + сервер (прод)
+├── migrations/0001_init.sql  ← схема ТЗ 5
+├── scripts/
+│   ├── deploy_vps.sh         ← развёртывание сервера на VPS (systemd, 0.0.0.0:8080)
+│   ├── build_apk.sh/.bat     ← локальная сборка APK
+│   └── check_safety.sh       ← проверка OSM-правил одним запуском (Docker)
+│       (прод-пайплайн OSM, Windows-скрипты и setup_mobile_toolchain — в архиве MVP-1)
+├── server/                   ← Go 1.22 (cmd/shards, cmd/kavery-keygen, internal/*, live/, e2e/)
+└── client/                   ← Flutter (lib/, pubspec.yaml, android/)
+```
+
+> Файлы, не влияющие на сборку/проверки (ТЗ-документы в `docs/`, протоколы
+> тестов в `evidence/`, прод-скрипты OSM, pubspec.lock, gradle-wrapper.jar —
+> регенерируется в CI), лежат в архиве пакета MVP-1 и добавляются в репо по
+> мере необходимости.
