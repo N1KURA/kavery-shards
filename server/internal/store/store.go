@@ -3,10 +3,10 @@
 package store
 
 import (
-        "errors"
-        "time"
+	"errors"
+	"time"
 
-        "shards/internal/model"
+	"shards/internal/model"
 )
 
 // ErrNotFound — объект не найден.
@@ -17,58 +17,58 @@ var ErrConflict = errors.New("store: конфликт")
 
 // Store — полное хранилище доменных объектов.
 type Store interface {
-        Close() error
+	Close() error
 
-        // Users.
-        CreateUser(u *model.User) error
-        UserByID(id string) (*model.User, error)
-        UserByDevice(deviceID string) (*model.User, error)
-        UpdateUser(u *model.User) error
+	// Users.
+	CreateUser(u *model.User) error
+	UserByID(id string) (*model.User, error)
+	UserByDevice(deviceID string) (*model.User, error)
+	UpdateUser(u *model.User) error
 
-        // Spawns.
-        CreateSpawn(s *model.Spawn) error
-        SpawnByID(id string) (*model.Spawn, error)
-        UpdateSpawn(s *model.Spawn) error
-        // ActiveSpawnsInRadius — осколки в статусе active вокруг точки
-        // (анти-кластер > 200 м и радар /spawns/nearby).
-        ActiveSpawnsInRadius(p model.GeoPoint, radiusM float64) ([]*model.Spawn, error)
-        ActiveSpawnsByUser(userID string) ([]*model.Spawn, error)
-        CountSpawnsSince(district string, since time.Time) (int, error)
-        ExpireStaleSpawns(now time.Time) (expired int, err error)
+	// Spawns.
+	CreateSpawn(s *model.Spawn) error
+	SpawnByID(id string) (*model.Spawn, error)
+	UpdateSpawn(s *model.Spawn) error
+	// ActiveSpawnsInRadius — осколки в статусе active вокруг точки
+	// (анти-кластер > 200 м и радар /spawns/nearby).
+	ActiveSpawnsInRadius(p model.GeoPoint, radiusM float64) ([]*model.Spawn, error)
+	ActiveSpawnsByUser(userID string) ([]*model.Spawn, error)
+	CountSpawnsSince(district string, since time.Time) (int, error)
+	ExpireStaleSpawns(now time.Time) (expired int, err error)
 
-        // Zones — закрытые партнёрские зоны.
-        Zones() ([]*model.Zone, error)
+	// Zones — закрытые партнёрские зоны.
+	Zones() ([]*model.Zone, error)
 
-        // Attestations.
-        CreateAttestation(a *model.Attestation) error
-        AttestationByID(id string) (*model.Attestation, error)
-        AttestationsByUser(userID string, limit, offset int) ([]*model.Attestation, error)
-        PendingAttestations(limit int) ([]*model.Attestation, error)
-        MarkAttestationsBatched(ids []string, batchID int64) error
-        LastAttestationByUser(userID string) (*model.Attestation, error)
-        CountAttestationsSince(userID string, since time.Time) (int, error)
-        SetAttestationIncluded(batchID int64, at time.Time, blockHeight int64) error
+	// Attestations.
+	CreateAttestation(a *model.Attestation) error
+	AttestationByID(id string) (*model.Attestation, error)
+	AttestationsByUser(userID string, limit, offset int) ([]*model.Attestation, error)
+	PendingAttestations(limit int) ([]*model.Attestation, error)
+	MarkAttestationsBatched(ids []string, batchID int64) error
+	LastAttestationByUser(userID string) (*model.Attestation, error)
+	CountAttestationsSince(userID string, since time.Time) (int, error)
+	SetAttestationIncluded(batchID int64, at time.Time, blockHeight int64) error
 
-        // Nullifiers (уникальность «одна точка — одна аттестация», TTL 24 ч).
-        UseNullifier(hash, userID, pointHash string, at time.Time) error
-        HasNullifier(hash string) (bool, error)
+	// Nullifiers (уникальность «одна точка — одна аттестация», TTL 24 ч).
+	UseNullifier(hash, userID, pointHash string, at time.Time) error
+	HasNullifier(hash string) (bool, error)
 
-        // Batches.
-        NextBatchID() (int64, error)
-        CreateBatch(b *model.Batch) error
-        UpdateBatch(b *model.Batch) error
-        Batches(limit int) ([]*model.Batch, error)
+	// Batches.
+	NextBatchID() (int64, error)
+	CreateBatch(b *model.Batch) error
+	UpdateBatch(b *model.Batch) error
+	Batches(limit int) ([]*model.Batch, error)
 }
 
 // Cache — кэш hot-данных (Redis 7+ в prod, mem в тестах).
 // Ключи ТЗ 5: heatmap:active_users, spawn:{id}, rate:{user_id}, nullifier:{hash}.
 type Cache interface {
-        Close() error
-        // RememberNullifier — SET NX EX 24h; false если уже был (двойная защита
-        // поверх PostgreSQL unique).
-        RememberNullifier(hash string) (bool, error)
-        // HeatmapTouch — отметка активности игрока (TTL 15 мин, ТЗ 3.1).
-        HeatmapTouch(userID string, p model.GeoPoint) error
-        // RateIncr — счётчик в скользящем окне; возвращает значение после инкремента.
-        RateIncr(key string, window time.Duration) (int64, error)
+	Close() error
+	// RememberNullifier — SET NX EX 24h; false если уже был (двойная защита
+	// поверх PostgreSQL unique).
+	RememberNullifier(hash string) (bool, error)
+	// HeatmapTouch — отметка активности игрока (TTL 15 мин, ТЗ 3.1).
+	HeatmapTouch(userID string, p model.GeoPoint) error
+	// RateIncr — счётчик в скользящем окне; возвращает значение после инкремента.
+	RateIncr(key string, window time.Duration) (int64, error)
 }
