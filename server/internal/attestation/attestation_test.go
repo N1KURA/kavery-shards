@@ -140,6 +140,44 @@ func TestSubmitHappyPath(t *testing.T) {
 	}
 }
 
+// ТЗ-Архимед п.3: датчики недоступны — клиент шлёт пустую трассу с
+// trace_incomplete: подача принимается (не отказ), sensor-флаг в
+// user.flags не копится (иначе 3 подписи на телефоне без датчиков —
+// теневой бан), репутация растёт как у чистой аттестации.
+func TestSubmitTraceIncompleteFallback(t *testing.T) {
+	svc, st, _, _ := newHarness(t)
+	// Репутация 50: clampRep ограничивает её сверху сотней — со 100 прирост
+	// +1 схлопнулся бы в 100 и тест не отличил бы «+1» от «0».
+	if err := st.CreateUser(&model.User{ID: "player-1", DeviceID: "dev-player-1", Reputation: 50, Settings: model.UserSettings{RadarRadiusM: 300}}); err != nil {
+		t.Fatalf("создание игрока: %v", err)
+	}
+	spawns, _ := st.ActiveSpawnsInRadius(model.GeoPoint{Lat: 55.75, Lng: 37.61}, 1000)
+	if len(spawns) == 0 {
+		t.Fatal("нет осколка")
+	}
+	req := validRequest(spawns[0], time.Now())
+	req.SensorTrace = nil
+	req.TraceIncomplete = true
+
+	res, err := svc.Submit("player-1", req, "ip", 1)
+	if err != nil {
+		t.Fatalf("Submit с пустой трассой и trace_incomplete: %v", err)
+	}
+	if !res.Accepted || res.Reward != 1_000_000 {
+		t.Fatalf("результат: %+v", res)
+	}
+	u, _ := st.UserByID("player-1")
+	if len(u.Flags) != 0 {
+		t.Fatalf("флаги игрока: %v — sensor_trace_too_short не должен ставиться", u.Flags)
+	}
+	if u.Reputation != 51 {
+		t.Fatalf("репутация: %d — ожидался +1 чистой аттестации", u.Reputation)
+	}
+	if res.Attestation.Status != model.AttStatusPending {
+		t.Fatalf("статус аттестации: %v", res.Attestation.Status)
+	}
+}
+
 func TestSubmitOrderedFailures(t *testing.T) {
 	svc, st, _, _ := newHarness(t)
 	ensureUser(t, st, "player-1")
