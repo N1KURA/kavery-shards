@@ -76,12 +76,14 @@ class Profile {
   final int balance; // нит (1 монета = 1e6)
   final int reputation;
   final int radarRadiusM;
+  final String kaveryAddress; // «0x» + 40 hex — для будущих выплат
 
   const Profile({
     required this.id,
     required this.balance,
     required this.reputation,
     required this.radarRadiusM,
+    this.kaveryAddress = '',
   });
 
   String get balanceCoins => (balance / 1e6).toStringAsFixed(2);
@@ -91,7 +93,23 @@ class Profile {
         balance: (j['balance'] as num?)?.toInt() ?? 0,
         reputation: (j['reputation'] as num?)?.toInt() ?? 100,
         radarRadiusM: ((j['settings'] as Map<String, dynamic>?)?['radar_radius_m'] as num?)?.toInt() ?? 300,
+        kaveryAddress: j['kavery_address'] as String? ?? '',
       );
+}
+
+/// Формат адреса Kavery: «0x» + ровно 40 hex-символов.
+/// Приватный ключ в приложение не вводится — только публичный адрес.
+bool isValidKaveryAddress(String s) {
+  if (s.length != 42 || !s.startsWith('0x')) return false;
+  final hex = s.substring(2);
+  for (final c in hex.split('')) {
+    final ok =
+        (c.compareTo('0') >= 0 && c.compareTo('9') <= 0) ||
+            (c.compareTo('a') >= 0 && c.compareTo('f') <= 0) ||
+            (c.compareTo('A') >= 0 && c.compareTo('F') <= 0);
+    if (!ok) return false;
+  }
+  return hex.isNotEmpty;
 }
 
 /// Батч фиксации (GET /api/v1/chain/batches, ТЗ 3.7).

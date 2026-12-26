@@ -3,23 +3,23 @@
 // (dist ≤ 2 м/с × dt), согласованность датчиков — сервер (ТЗ 3.5).
 import 'dart:async';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models.dart';
+import 'token_store.dart';
 
 class DeviceIdentity {
   static const _key = 'shards.device_id';
-  final _storage = const FlutterSecureStorage();
 
-  /// UUID v4 из secure storage; создаётся один раз (ТЗ 3.3: никаких PII).
+  /// UUID v4: secure storage, при недоступности Keystore — SharedPreferences
+  /// (TokenStore); создаётся один раз (ТЗ 3.3: никаких PII).
   Future<String> get deviceId async {
-    var id = await _storage.read(key: _key);
+    var id = await TokenStore.read(_key);
     if (id == null || id.isEmpty) {
       id = const Uuid().v4();
-      await _storage.write(key: _key, value: id);
+      await TokenStore.write(_key, id);
     }
     return id;
   }

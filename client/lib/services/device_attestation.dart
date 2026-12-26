@@ -4,20 +4,19 @@
 // google-services.json и серверную верификацию Integrity Verdict (Этап 2).
 import 'dart:math';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-
+import 'token_store.dart';
 import 'sensor_trace.dart';
 
 /// Токен-заглушка формата "basic.<uuid устройства>-<nonce>".
 /// Сервер MVP-1 (auth.BasicVerifier) принимает любой токен длиной ≥16.
+/// Nonce хранится в secure storage (фоллбек — SharedPreferences, TokenStore).
 Future<String> getDeviceAttestation() async {
-  const storage = FlutterSecureStorage();
   const key = 'shards.attestation.nonce';
-  var nonce = await storage.read(key: key);
-  if (nonce == null) {
+  var nonce = await TokenStore.read(key);
+  if (nonce == null || nonce.isEmpty) {
     nonce = DateTime.now().millisecondsSinceEpoch.toRadixString(36) +
         Random().nextInt(1 << 32).toRadixString(36);
-    await storage.write(key: key, value: nonce);
+    await TokenStore.write(key, nonce);
   }
   final deviceId = await DeviceIdentity().deviceId;
   return 'basic.$deviceId-$nonce';

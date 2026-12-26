@@ -15,6 +15,7 @@ dependencies:
   geolocator: ^13.0.1       # геолокация (ТЗ 4.2)
   sensors_plus: ^6.1.1      # акселерометр/гироскоп/магнитометр — сенсорная трасса
   flutter_secure_storage: ^9.2.2 # device_id UUID v4 (ТЗ 3.3)
+  shared_preferences: ^2.2.3 # фоллбек хранения токена/device_id, если Keystore недоступен
   uuid: ^4.4.0              # генерация device_id (ТЗ 3.3)
   # flutter_compass: ^0.8.0 — ТРЕБУЕТ NDK/CMake (jni); в песочнице отключён:
   # раскомментируйте для release-сборки на машине с Android NDK.
