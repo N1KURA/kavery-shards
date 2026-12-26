@@ -12,7 +12,7 @@ live-интеграция с реальным узлом Kavery 1.5.11.12**.
 | 1.2/3.1/13 PostGIS-фильтр | pg-реализация OSMSource: `ST_Contains` по `osm_pedestrian_zones`, `ST_Intersects` по `osm_exclusions` (вода/ж/д/трасса/стройка/промзона/частные/военные), KNN + `ST_ClosestPoint` по `osm_footways`; fail-safe: ошибка БД = «исключено» | `server/internal/store/pg/osm.go` |
 | 3.2 Attestation Service | проверки по порядку: спавн активен/TTL → timestamp → ≤30 м → device attestation → sensor_trace (≥3 точек, dist ≤ 2 м/с·dt, датчики) → nullifier (серверный: H(сид игрока‖хеш точки), PG unique + Redis TTL 24 ч) → rate limit ≤6/ч ≤30/день → anti-fraud score | `server/internal/attestation/` |
 | 3.3 Auth Service | регистрация по device_id (UUID v4, валидация) + device attestation (фоллбек basic для APK вне Play), JWT access 15 мин / refresh 30 дней, повторная регистрация возвращает того же игрока | `server/internal/auth/` |
-| 3.4 User Service | GET /me, PATCH /me/settings (200–500 м), GET /me/attestations | `server/internal/api/handlers.go` |
+| 3.4 User Service | GET /me, PATCH /me/wallet (адрес Kavery 0x+40hex), PATCH /me/settings (200–500 м), GET /me/attestations | `server/internal/api/handlers.go` |
 | 3.5 Anti-cheat | телепортация (>25 м/с), слишком гладкая траектория, нереалистичные датчики, много устройств с IP, флаги → репутация → теневой бан при ≥3 | `server/internal/anticheat/` |
 | 3.6 WebSocket | WSS /ws, JWT в handshake, события spawn:new/spawn:expired/spawn:claimed/balance:update/batch:included, лимит 10 сообщ/с | `server/internal/ws/` |
 | 3.7 Chain Client | REST к Kavery (два узла, переключение по правилу канона 1.5.11.12: высота → tip_hash), nonce из цепи (GET /api/nonce), self-Transfer с data, батч раз в минуту | `server/internal/chainclient/`, `server/internal/batcher/` |
@@ -59,8 +59,8 @@ FAIL), шаг 7 детерминирован (прыжок 270–700 м при d
 # узел Kavery 1.5.11.12 (свежая цепь, один валидатор, адрес сервера профинансирован):
 kavery node --name n1 --api 127.0.0.1:17000 --p2p 127.0.0.1:17001 \
   --key <hex32> --validators self --fresh --seal-interval 8 --alloc <SERVER_ADDR>=10
-# сервер (батчер каждые 15 с, демо-парк):
-BATCH_INTERVAL=15s OSM_DEMO_CENTER=55.75,37.61 SERVER_KEY_HEX=<hex32> \
+# сервер (батчер каждые 15 с; спавн — вокруг GPS активных игроков):
+BATCH_INTERVAL=15s SERVER_KEY_HEX=<hex32> \
 JWT_SECRET=<32+> KAVERY_NODES=n1=http://127.0.0.1:17000 go run ./cmd/shards
 # E2E (сервер не перезапускать между прогонами — это и есть регресс-проверка 5b):
 KAVERY_E2E_SERVER=http://127.0.0.1:8080 KAVERY_E2E_WS=ws://127.0.0.1:8080/ws \
@@ -90,8 +90,9 @@ Live-тест поймал и зафиксировал **3 реальных ра
 ```bash
 sudo ./scripts/deploy_vps.sh
 # соберёт server/, сгенерирует ключ, запустит systemd-юнит shards.service
-# на 0.0.0.0:8080 (KAVERY_NODES=http://92.242.61.243:7000, STORE=memory,
-# демо-парк OSM_DEMO_CENTER=55.75,37.61) и напечатает команду пополнения.
+# на 0.0.0.0:8080 (KAVERY_NODES=http://92.242.61.243:7000, STORE=memory —
+# динамический спавн вокруг GPS активных игроков) и напечатает команду
+# пополнения.
 ```
 Правило узла «сумма > 0»: батч — самоперевод сервера на 1 нит (fee=0), поэтому
 адрес сервера пополняется на ≥1 нит родным CLI узла:
@@ -109,10 +110,13 @@ sudo systemctl restart shards                     # 3) уже запущен —
 ```bash
 cd server
 JWT_SECRET=$(head -c 32 /dev/urandom | base64 | tr -d '+/=')
-go run ./cmd/shards   # STORE=memory CACHE=memory, OSM_DEMO_CENTER для тестового парка
+go run ./cmd/shards   # STORE=memory CACHE=memory — динамический спавн вокруг игроков
 curl localhost:8080/health
 ```
-Демо-парк: `OSM_DEMO_CENTER="55.75,37.61"` — квадрат ~1 км с пешей сеткой.
+Спавн глобальный и динамический: осколки появляются в кольце 150–500 м вокруг
+GPS активных игроков (любой город/страна); игроки одного района видят одни и
+те же точки (heatmap активных, ТЗ 5). Фиксированных координат в конфигах нет;
+демо-центр используется только автотестами.
 
 ### Docker Compose (PostgreSQL+PostGIS, Redis, сервер):
 ```bash
@@ -137,8 +141,9 @@ KAVERY_LIVE_URL=http://127.0.0.1:17000 KAVERY_LIVE_KEY=<SERVER_KEY_HEX> go test 
 `SHARDS_PORT` (8080), `STORE` (memory|postgres), `DATABASE_URL`, `MIGRATE`,
 `CACHE` (memory|redis), `REDIS_ADDR`, `JWT_SECRET` (≥32), `SERVER_KEY_HEX`,
 `KAVERY_NODES` (`n1=http://…:7000,n2=http://…:7000`), `BATCH_INTERVAL` (1m),
-`BATCH_MAX` (200), `REWARD_NIT` (1000000 = 1 монета), `PARTNER_MULT` (3.0),
-`OSM_DEMO_CENTER`.
+`BATCH_MAX` (200), `REWARD_NIT` (1000000 = 1 монета), `PARTNER_MULT` (3.0).
+Фиксированных гео-координат среди переменных нет (OSM_DEMO_CENTER — только
+внутри автотестов).
 
 ### Flutter-клиент
 `client/` — lib/ + pubspec + Android-обёртки (Gradle с ограничением -Xmx1G).
