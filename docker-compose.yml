@@ -52,8 +52,6 @@ services:
       BATCH_INTERVAL: 1m
       REWARD_NIT: "1000000"
       PARTNER_MULT: "3.0"
-      # Dev-режим OSM: демо-парк вокруг центра (без osm2pgsql).
-      OSM_DEMO_CENTER: ${OSM_DEMO_CENTER:-55.75,37.61}
     ports:
       - "8080:8080"
 
