@@ -1,4 +1,16 @@
 // Подписание MVP-1 (ТЗ 4.1): сканирование → сенсорная трасса → отправка → результат.
+//
+// Разбор полёта 26.12 (ТЗ-Архимед):
+//   • сбор трассы ≤2 с (было 5 с «и висим»: на 1 м оставалось 38 с TTL —
+//     подписание обязано занимать ≤3–5 с);
+//   • TTL проверяется ДО сбора и ПОСЛЕ — «осколок истёк» вместо
+//     «Сенсорная трасса не собрана» (та ошибка была про пустой GPS-стрим,
+//     стоя на месте игрок не получал событий и падал до отправки);
+//   • фоллбек MVP: датчики недоступны/трасса пустая — подписание НЕ
+//     блокируется, уходит с флагом trace_incomplete (сервер принимает
+//     с флагом, а не отказом);
+//   • все ошибки стримов и отправки логируются с явной причиной.
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -6,6 +18,8 @@ import '../models.dart';
 import '../services/api_client.dart';
 import '../services/sensor_trace.dart';
 import '../services/device_attestation.dart';
+
+void _log(String msg) => debugPrint('[sign] $msg');
 
 class SigningScreen extends StatefulWidget {
   final Spawn spawn;
@@ -22,7 +36,7 @@ enum _Stage { scanning, sensor, sending, done, failed }
 class _SigningScreenState extends State<SigningScreen> {
   _Stage _stage = _Stage.scanning;
   String _result = '';
-  final _collector = SensorTraceCollector();
+  SensorTraceCollector? _collector;
 
   @override
   void initState() {
@@ -32,28 +46,52 @@ class _SigningScreenState extends State<SigningScreen> {
 
   @override
   void dispose() {
-    _collector.stop();
+    _collector?.stop();
     super.dispose();
+  }
+
+  /// TTL-гейт: осколок догорел — не тратим ни секунды на сбор трассы.
+  bool get _expired => widget.spawn.ttlSeconds <= 0;
+
+  void _fail(String msg) {
+    if (!mounted) return;
+    setState(() { _stage = _Stage.failed; _result = msg; });
   }
 
   Future<void> _run() async {
     // Этап 1: «сканирование» (анимация, ТЗ 4.1).
     await Future.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
-    setState(() => _stage = _Stage.sensor);
+    _log('старт: ttl=${widget.spawn.ttlSeconds} с, '
+        'позиция радара=${widget.myPosition != null ? 'есть' : 'нет'}');
 
-    // Этап 2: сенсорная трасса (ТЗ 3.2 п.5) — собираем ~5 с.
-    await _collector.start();
-    await Future.delayed(const Duration(seconds: 5));
-    await _collector.stop();
-    if (!mounted) return;
-    if (!_collector.isReady) {
-      setState(() { _stage = _Stage.failed; _result = 'Сенсорная трасса не собрана'; });
+    if (_expired) {
+      _fail('Осколок истёк — возьмите новый на радаре');
+      return;
+    }
+
+    // Этап 2: сенсорная трасса — таймер 250 мс, ≤2 с, 3–5 точек
+    // гарантированно (стоя на месте в том числе).
+    setState(() => _stage = _Stage.sensor);
+    final collector = SensorTraceCollector(
+      initialLat: widget.myPosition?.latitude,
+      initialLng: widget.myPosition?.longitude,
+    );
+    _collector = collector;
+    final trace = await collector.collect();
+    _log('трасса: ${trace.samples.length} точек, полная=${trace.complete}'
+        '${trace.reason.isEmpty ? '' : ', причина: ${trace.reason}'}, '
+        '${trace.sensorStats}');
+
+    // TTL мог догореть за время сбора (≤2 с) — проверяем ещё раз.
+    if (_expired) {
+      _fail('Осколок истёк — возьмите новый на радаре');
       return;
     }
     setState(() => _stage = _Stage.sending);
 
     // Этап 3: device attestation + отправка (ТЗ 3.2 пп.4, раздел 6).
+    // Фоллбек MVP: неполная/пустая трасса не блокирует подписание.
     try {
       final attestation = await getDeviceAttestation();
       final api = ApiClientHolder.instance!;
@@ -64,16 +102,24 @@ class _SigningScreenState extends State<SigningScreen> {
         spawnId: widget.spawn.id,
         point: point,
         deviceAttestation: attestation,
-        sensorTrace: _collector.trace,
+        sensorTrace: trace.samples,
+        traceIncomplete: !trace.complete,
       );
       if (!mounted) return;
       setState(() { _stage = _Stage.done; _result = 'Аттестация принята'; });
     } on ApiException catch (e) {
       if (!mounted) return;
-      setState(() { _stage = _Stage.failed; _result = e.message; });
+      _log('отправка отклонена: $e');
+      // TTL умер на отправке — человеческим языком, не «трасса не собрана».
+      if (e.message.toLowerCase().contains('ttl')) {
+        _fail('Осколок истёк — возьмите новый на радаре');
+      } else {
+        _fail(e.message);
+      }
     } catch (e) {
       if (!mounted) return;
-      setState(() { _stage = _Stage.failed; _result = '$e'; });
+      _log('отправка упала: $e');
+      _fail('Нет связи с сервером: $e');
     }
   }
 
