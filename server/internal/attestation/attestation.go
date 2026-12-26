@@ -58,7 +58,13 @@ type Request struct {
 	Point             model.GeoPoint       `json:"point"`
 	DeviceAttestation string               `json:"device_attestation"`
 	SensorTrace       []model.SensorSample `json:"sensor_trace"`
-	Nullifier         string               `json:"nullifier"`
+	// TraceIncomplete — MVP-фоллбек клиента (ТЗ-Архимед п.3): датчики
+	// недоступны/стрим ошибся — трасса пустая или короче 3 точек.
+	// Подача принимается с флагом, а не отклонением; sensor-флаг не
+	// идёт в user.flags (иначе 3 подписи на телефоне без датчиков —
+	// теневой бан). Разрыв/обратное время трассы всё равно караются.
+	TraceIncomplete bool   `json:"trace_incomplete"`
+	Nullifier       string `json:"nullifier"`
 }
 
 // Result — исход подачи.
@@ -140,9 +146,13 @@ func (s *Service) Submit(userID string, req Request, ip string, ipDevices int) (
 	}
 
 	// 5. sensor_trace: длина ≥3, непрерывность, согласованность датчиков.
-	flags := anticheat.Checker{}.Check(u, a, nil, ipDevices).Flags
-	if hasFlag(flags, "sensor_trace_too_short", "sensor_trace_discontinuous",
-		"sensor_trace_time_backwards") {
+	// Фоллбек MVP: клиент честно объявил trace_incomplete — коротая/
+	// пустая трасса принимается (не отказ), sensor-флаг в репутацию
+	// не идёт (см. фильтр в п.8).
+	traceFlags := anticheat.Checker{}.Check(u, a, nil, ipDevices).Flags
+	badTrace := hasFlag(traceFlags, "sensor_trace_too_short",
+		"sensor_trace_discontinuous", "sensor_trace_time_backwards")
+	if badTrace && !req.TraceIncomplete {
 		a.Status = model.AttStatusRejected
 		a.RejectReason = ErrSensorTrace.Error()
 		_ = s.store.CreateAttestation(a)
@@ -179,6 +189,12 @@ func (s *Service) Submit(userID string, req Request, ip string, ipDevices int) (
 	// много устройств с одного IP.
 	last, _ := s.store.LastAttestationByUser(userID)
 	ac := anticheat.Checker{}.Check(u, a, last, ipDevices)
+	if req.TraceIncomplete {
+		// Заявленная клиентом неполнота трассы — не фрод: флаг
+		// sensor_trace_too_short не попадает в user.flags,
+		// репутация и теневой бан не страдают.
+		ac.Flags = withoutFlag(ac.Flags, "sensor_trace_too_short")
+	}
 	if ac.Score >= 1.0 {
 		a.Status = model.AttStatusRejected
 		a.RejectReason = ErrFraudScore.Error()
@@ -260,4 +276,15 @@ func hasFlag(flags []string, want ...string) bool {
 		}
 	}
 	return false
+}
+
+// withoutFlag — убрать перечисленные флаги из набора (не мутирует вход).
+func withoutFlag(flags []string, drop ...string) []string {
+	var out []string
+	for _, f := range flags {
+		if !hasFlag([]string{f}, drop...) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
