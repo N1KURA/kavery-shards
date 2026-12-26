@@ -2,11 +2,13 @@
 // адрес сервера Shards. Адрес сохраняется в secure storage и применяется
 // сразу (перезапуск сессии); WS вычисляется автоматически.
 import 'package:flutter/material.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../main.dart';
+import '../models.dart';
+import '../services/api_client.dart';
 import '../services/server_config.dart';
+import '../services/token_store.dart';
 
 class OnboardingScreen extends StatefulWidget {
   const OnboardingScreen({super.key});
@@ -18,10 +20,12 @@ class OnboardingScreen extends StatefulWidget {
 class _OnboardingScreenState extends State<OnboardingScreen> {
   final _controller = PageController();
   final _serverCtl = TextEditingController();
+  final _walletCtl = TextEditingController();
   int _page = 0;
   bool _permissionsOk = false;
   ServerConfig? _cfg;
   String? _serverError;
+  String? _walletError;
 
   static const _slides = <(String, String, IconData)>[
     ('Осколки рядом', 'В пешеходных зонах появляются осколки блоков Kavery. Дойди по радару и подпиши аттестацию места — за неё начисляются монеты.', Icons.blur_on),
@@ -42,12 +46,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     }).catchError((_) {
       // secure storage недоступен (например, в widget-тестах) — поле пустое.
     });
+    TokenStore.read(ApiClient.kaveryAddressKey).then((v) {
+      if (!mounted || v == null || v.isEmpty) return;
+      _walletCtl.text = v;
+    });
   }
 
   @override
   void dispose() {
     _controller.dispose();
     _serverCtl.dispose();
+    _walletCtl.dispose();
     super.dispose();
   }
 
@@ -58,7 +67,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         geo != LocationPermission.unableToDetermine);
   }
 
-  /// Сохранить адрес сервера (валидация + secure storage). false — ошибка ввода.
+  /// Сохранить адрес сервера и кошелька Kavery (валидация + secure storage).
+  /// false — ошибка ввода.
   Future<bool> _saveServer() async {
     final url = ServerConfig.normalizeHttp(_serverCtl.text);
     if (url == null) {
@@ -66,15 +76,24 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           'Нужен адрес вида http://IP:8080 (или https://домен). ws:// не нужен — он вычисляется сам.');
       return false;
     }
+    // Адрес Kavery: необязательное поле, но если заполнено — формат
+    // «0x» + ровно 40 hex-символов. Приватный ключ НЕ вводится.
+    final wallet = _walletCtl.text.trim();
+    if (wallet.isNotEmpty && !isValidKaveryAddress(wallet)) {
+      setState(() => _walletError = 'Формат: 0x + 40 hex-символов (0-9, a-f, A-F)');
+      return false;
+    }
     await (_cfg ?? const ServerConfig('', '', '')).save(url);
+    if (wallet.isNotEmpty) {
+      await TokenStore.write(ApiClient.kaveryAddressKey, wallet);
+    }
     return true;
   }
 
   /// Завершить онбординг: пометить пройденным и пересоздать сессию,
   /// чтобы радар подключился к выбранному адресу (RestartWidget в main.dart).
   Future<void> _finish() async {
-    const storage = FlutterSecureStorage();
-    await storage.write(key: 'shards.onboarded', value: '1');
+    await TokenStore.write('shards.onboarded', '1');
     if (!mounted) return;
     RestartWidget.restartApp(context);
   }
@@ -98,10 +117,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     await _finish();
   }
 
-  /// «Пропустить»: адрес не трогаем (действует сохранённый/дефолт).
+  /// «Пропустить»: адреса не трогаем (действуют сохранённые/дефолт).
   Future<void> _skip() async {
-    const storage = FlutterSecureStorage();
-    await storage.write(key: 'shards.onboarded', value: '1');
+    await TokenStore.write('shards.onboarded', '1');
     if (!mounted) return;
     RestartWidget.restartApp(context);
   }
@@ -119,7 +137,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 itemCount: _slides.length + 1,
                 onPageChanged: (i) => setState(() {
                   _page = i;
-                  if (i != _slides.length) _serverError = null;
+                  if (i != _slides.length) {
+                    _serverError = null;
+                    _walletError = null;
+                  }
                 }),
                 itemBuilder: (_, i) {
                   if (i == _slides.length) {
@@ -209,6 +230,23 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               hintText: 'http://92.242.61.243:8080',
               border: const OutlineInputBorder(),
               errorText: _serverError,
+            ),
+          ),
+          const SizedBox(height: 12),
+          // Адрес кошелька Kavery: только публичный адрес для будущих выплат;
+          // приватный ключ в приложение НЕ вводится.
+          TextField(
+            controller: _walletCtl,
+            keyboardType: TextInputType.text,
+            enableSuggestions: false,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: 'Адрес Kavery (0x…) — необязательно',
+              hintText: '0x + 40 hex-символов',
+              border: const OutlineInputBorder(),
+              errorText: _walletError,
+              helperText: 'Для будущих выплат монет; приватный ключ вводить нельзя',
+              helperMaxLines: 2,
             ),
           ),
           const SizedBox(height: 12),
