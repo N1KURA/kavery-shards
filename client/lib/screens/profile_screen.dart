@@ -2,13 +2,19 @@
 // история + кооп-цель сезона (без лидербордов, ТЗ 1.2) + батчи цепи (ТЗ 6).
 // Плюс ID игрока, адрес кошелька Kavery (привязка через PATCH /me/wallet;
 // приватный ключ НЕ вводится) и адрес сервера Shards.
+//
+// Финальный список п.6: таймаут 5 с, перехват ошибок, текст ошибки и кнопка
+// «Повторить» — никакого бесконечного спиннера.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../main.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../services/server_config.dart';
-import '../services/token_store.dart';
+
+const profileTimeout = Duration(seconds: 5);
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -21,6 +27,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Profile? _profile;
   List<Batch> _batches = const [];
   String? _error;
+  bool _loading = false;
   ServerConfig? _cfg;
 
   @override
@@ -30,16 +37,34 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _load() async {
-    _cfg = await ServerConfig.load();
-    final api = ApiClientHolder.instance!;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
-      final p = await api.me();
-      final b = await api.batches(limit: 20);
+      final api = ApiClientHolder.instance;
+      if (api == null) {
+        throw ApiException(401, 'сессия ещё не готова — вернитесь на радар');
+      }
+      final cfg = await ServerConfig.load();
+      final p = await api.me().timeout(profileTimeout);
+      final b = await api.batches(limit: 20).timeout(profileTimeout);
       if (!mounted) return;
-      setState(() { _profile = p; _batches = b; _error = null; });
+      setState(() {
+        _profile = p;
+        _batches = b;
+        _cfg = cfg;
+        _error = null;
+        _loading = false;
+      });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = '$e');
+      setState(() {
+        _error = e is TimeoutException
+            ? 'Сервер не ответил за ${profileTimeout.inSeconds} с'
+            : '$e';
+        _loading = false;
+      });
     }
   }
 
@@ -151,14 +176,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
             FilledButton(
               onPressed: () async {
                 final addr = ctl.text.trim();
+                // Пустое поле = отвязать адрес? Нет: пустое значение —
+                // «не привязывать», для отвязки адрес не предусмотрен.
                 if (!isValidKaveryAddress(addr)) {
                   setDialogState(() =>
                       error = 'Формат: 0x + 40 hex-символов (0-9, a-f, A-F)');
                   return;
                 }
                 try {
-                  final updated = await api.setWallet(addr);
-                  await TokenStore.write(ApiClient.kaveryAddressKey, addr);
+                  final updated = await api.setWallet(addr).timeout(profileTimeout);
+                  await api.saveKaveryAddress(addr);
                   if (dialogCtx.mounted) Navigator.of(dialogCtx).pop(true);
                   _profile = updated;
                 } catch (e) {
@@ -179,86 +206,139 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final p = _profile;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Профиль')),
-      body: p == null
-          ? Center(child: _error != null ? Text(_error!) : const CircularProgressIndicator())
-          : ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text('${p.balanceCoins} монет',
-                          style: Theme.of(context).textTheme.titleLarge),
-                      const SizedBox(height: 4),
-                      Text('репутация ${p.reputation} · всего аттестаций в батчах: ${_batches.fold<int>(0, (s, b) => s + b.count)}'),
-                      const Divider(height: 20),
-                      Text('ID игрока: ${p.id}',
-                          style: Theme.of(context).textTheme.bodySmall),
-                      const SizedBox(height: 8),
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.account_balance_wallet_outlined),
-                        title: Text(p.kaveryAddress.isEmpty
-                            ? 'Адрес Kavery: не привязан'
-                            : 'Адрес Kavery: ${p.kaveryAddress}'),
-                        subtitle: const Text('нажми, чтобы привязать/изменить (0x + 40 hex)'),
-                        onTap: () => _editWallet(context),
-                      ),
-                    ]),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                // Кооп-цель сезона (ТЗ 4.1 п.5): «Город собрал X / 1000».
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text('Кооп-цель сезона', style: Theme.of(context).textTheme.titleMedium),
-                      const SizedBox(height: 8),
-                      const Text('Город собрал 0 / 1000 осколков'),
-                      const SizedBox(height: 8),
-                      const LinearProgressIndicator(value: 0),
-                    ]),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text('Настройки', style: Theme.of(context).textTheme.titleMedium),
-                ListTile(
-                  leading: const Icon(Icons.radar),
-                  title: Text('Радиус радара: ${p.radarRadiusM} м'),
-                  subtitle: Slider(
-                    value: p.radarRadiusM.toDouble(),
-                    min: 200, max: 500, divisions: 6, // ТЗ 3.4: 200–500 м
-                    label: '${p.radarRadiusM} м',
-                    onChanged: (v) async {
-                      final updated = await ApiClientHolder.instance!.updateSettings(radarRadiusM: v.round());
-                      setState(() => _profile = updated);
-                    },
-                  ),
-                ),
-                // Адрес сервера Shards: вводится здесь или в онбординге,
-                // хранится в secure storage, WS вычисляется автоматически.
-                ListTile(
-                  leading: const Icon(Icons.dns),
-                  title: const Text('Сервер Shards'),
-                  subtitle: Text(_cfg == null
-                      ? 'загрузка…'
-                      : '${_cfg!.httpUrl} (${_cfg!.source})'),
-                  onTap: () => _editServer(context),
-                ),
-                const SizedBox(height: 12),
-                Text('Батчи фиксации в Kavery', style: Theme.of(context).textTheme.titleMedium),
-                for (final b in _batches)
-                  ListTile(
-                    leading: const Icon(Icons.link),
-                    title: Text('батч #${b.id} · ${b.count} аттестаций'),
-                    subtitle: Text('root ${b.merkleRoot.substring(0, 12)}… · блок ${b.blockHeight ?? "—"}'),
-                  ),
-              ],
+    Widget body;
+    if (_loading && p == null) {
+      // Спиннер только пока идёт загрузка — максимум 5 с (таймаут выше).
+      body = const Center(child: CircularProgressIndicator());
+    } else if (p == null) {
+      // Нет данных: текст ошибки + «Повторить». Вечного спиннера не бывает.
+      body = Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.cloud_off, size: 48, color: Colors.redAccent),
+              const SizedBox(height: 12),
+              Text(_error ?? 'неизвестная ошибка',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 13)),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: _load,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Повторить'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      body = ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text('Ошибка обновления: $_error (данные на ${_cfg?.httpUrl ?? '—'})',
+                  style: const TextStyle(color: Colors.amberAccent, fontSize: 12)),
             ),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('${p.balanceCoins} монет',
+                    style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 4),
+                Text('репутация ${p.reputation} · всего аттестаций в батчах: ${_batches.fold<int>(0, (s, b) => s + b.count)}'),
+                const Divider(height: 20),
+                Text('ID игрока: ${p.id}',
+                    style: Theme.of(context).textTheme.bodySmall),
+                const SizedBox(height: 8),
+                // user_id дублируем крупно: его спрашивают при разборе пилота.
+                Text('user_id: ${p.id}',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: Colors.white54)),
+                const SizedBox(height: 8),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.account_balance_wallet_outlined),
+                  title: Text(p.kaveryAddress.isEmpty
+                      ? 'Адрес Kavery: не привязан'
+                      : 'Адрес Kavery: ${p.kaveryAddress}'),
+                  subtitle: const Text('нажми, чтобы привязать/изменить (0x + 40 hex)'),
+                  onTap: () => _editWallet(context),
+                ),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 12),
+          // Кооп-цель сезона (ТЗ 4.1 п.5): «Город собрал X / 1000».
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('Кооп-цель сезона', style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 8),
+                const Text('Город собрал 0 / 1000 осколков'),
+                const SizedBox(height: 8),
+                const LinearProgressIndicator(value: 0),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text('Настройки', style: Theme.of(context).textTheme.titleMedium),
+          ListTile(
+            leading: const Icon(Icons.radar),
+            title: Text('Радиус радара: ${p.radarRadiusM} м'),
+            subtitle: Slider(
+              value: p.radarRadiusM.toDouble().clamp(200, 500),
+              min: 200, max: 500, divisions: 6, // ТЗ 3.4: 200–500 м
+              label: '${p.radarRadiusM} м',
+              onChanged: (v) async {
+                final messenger = ScaffoldMessenger.of(context);
+                try {
+                  final updated = await ApiClientHolder.instance
+                      ?.updateSettings(radarRadiusM: v.round())
+                      .timeout(profileTimeout);
+                  if (updated != null) setState(() => _profile = updated);
+                } catch (e) {
+                  messenger.showSnackBar(
+                      SnackBar(content: Text('Радиус не сохранён: $e')));
+                }
+              },
+            ),
+          ),
+          // Адрес сервера Shards: вводится здесь, хранится в SharedPreferences,
+          // WS вычисляется автоматически. Онбординг-поле необязательно.
+          ListTile(
+            leading: const Icon(Icons.dns),
+            title: const Text('Сервер Shards'),
+            subtitle: Text(_cfg == null
+                ? 'загрузка…'
+                : '${_cfg!.httpUrl} (${_cfg!.source})'),
+            onTap: () => _editServer(context),
+          ),
+          const SizedBox(height: 12),
+          Text('Батчи фиксации в Kavery', style: Theme.of(context).textTheme.titleMedium),
+          for (final b in _batches)
+            ListTile(
+              leading: const Icon(Icons.link),
+              title: Text('батч #${b.id} · ${b.count} аттестаций'),
+              subtitle: Text('root ${b.merkleRoot.substring(0, 12)}… · блок ${b.blockHeight ?? "—"}'),
+            ),
+        ],
+      );
+    }
+    return Scaffold(
+      appBar: AppBar(title: const Text('Профиль'), actions: [
+        IconButton(
+          tooltip: 'Повторить',
+          icon: const Icon(Icons.refresh),
+          onPressed: _loading ? null : _load,
+        ),
+      ]),
+      body: body,
     );
   }
 }

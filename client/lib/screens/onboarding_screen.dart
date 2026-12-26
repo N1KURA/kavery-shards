@@ -1,6 +1,11 @@
-// Онбординг MVP-1 (ТЗ 4.1): 4 экрана — что это, безопасность, анонимность,
-// адрес сервера Shards. Адрес сохраняется в secure storage и применяется
-// сразу (перезапуск сессии); WS вычисляется автоматически.
+// Онбординг MVP-1 (ТЗ 4.1): 4 слайда — что это, безопасность, анонимность,
+// адрес сервера Shards. НЕ блокирует запуск (финальный список п.1):
+// приложение открывает радар сразу, онбординг доступен из радара
+// (кнопка «Инструкция»). Поле адреса сервера можно оставить ПУСТЫМ —
+// тогда действует сохранённый адрес или дефолт пилота.
+// Поле «Адрес Kavery (0x…)» — необязательное; пустое значение не ломает
+// регистрацию и радар, привязать можно позже в профиле.
+// Приватный ключ Kavery в приложение НЕ вводится.
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -36,15 +41,15 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   @override
   void initState() {
     super.initState();
-    // Текущий действующий адрес (storage → dart-define → дефолт пилота).
+    // Текущий действующий адрес (prefs → dart-define → дефолт пилота).
     ServerConfig.load().then((c) {
       if (!mounted) return;
       setState(() {
         _cfg = c;
-        _serverCtl.text = c.httpUrl;
+        _serverCtl.text = c.source == 'по умолчанию' ? '' : c.httpUrl;
       });
     }).catchError((_) {
-      // secure storage недоступен (например, в widget-тестах) — поле пустое.
+      // хранилище недоступно — поле остаётся пустым, адрес по умолчанию.
     });
     TokenStore.read(ApiClient.kaveryAddressKey).then((v) {
       if (!mounted || v == null || v.isEmpty) return;
@@ -67,31 +72,38 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         geo != LocationPermission.unableToDetermine);
   }
 
-  /// Сохранить адрес сервера и кошелька Kavery (валидация + secure storage).
-  /// false — ошибка ввода.
+  /// Сохранить адрес сервера и кошелька Kavery (валидация + TokenStore).
+  /// false — ошибка ввода. ПУСТОЕ поле сервера — норма: ничего не сохраняем,
+  /// действует сохранённый ранее адрес или дефолт пилота (не блокируем).
   Future<bool> _saveServer() async {
-    final url = ServerConfig.normalizeHttp(_serverCtl.text);
-    if (url == null) {
-      setState(() => _serverError =
-          'Нужен адрес вида http://IP:8080 (или https://домен). ws:// не нужен — он вычисляется сам.');
-      return false;
+    final raw = _serverCtl.text.trim();
+    if (raw.isEmpty) {
+      setState(() => _serverError = null); // пустое — ок, берём дефолт
+    } else {
+      final url = ServerConfig.normalizeHttp(raw);
+      if (url == null) {
+        setState(() => _serverError =
+            'Нужен адрес вида http://IP:8080 (или https://домен). ws:// не нужен — он вычисляется сам.');
+        return false;
+      }
+      await (_cfg ?? const ServerConfig('', '', '')).save(url);
     }
     // Адрес Kavery: необязательное поле, но если заполнено — формат
-    // «0x» + ровно 40 hex-символов. Приватный ключ НЕ вводится.
+    // «0x» + ровно 40 hex-символов. Пустое — норма. Приватный ключ НЕ вводится.
     final wallet = _walletCtl.text.trim();
-    if (wallet.isNotEmpty && !isValidKaveryAddress(wallet)) {
+    if (wallet.isEmpty) {
+      setState(() => _walletError = null);
+    } else if (!isValidKaveryAddress(wallet)) {
       setState(() => _walletError = 'Формат: 0x + 40 hex-символов (0-9, a-f, A-F)');
       return false;
-    }
-    await (_cfg ?? const ServerConfig('', '', '')).save(url);
-    if (wallet.isNotEmpty) {
+    } else {
       await TokenStore.write(ApiClient.kaveryAddressKey, wallet);
     }
     return true;
   }
 
-  /// Завершить онбординг: пометить пройденным и пересоздать сессию,
-  /// чтобы радар подключился к выбранному адресу (RestartWidget в main.dart).
+  /// Завершить онбординг: пересоздать сессию, чтобы радар подключился
+  /// к выбранному адресу (RestartWidget в main.dart).
   Future<void> _finish() async {
     await TokenStore.write('shards.onboarded', '1');
     if (!mounted) return;
@@ -104,11 +116,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     }
   }
 
-  /// Кнопка последнего слайда: сохранить сервер → разрешения → старт.
+  /// Кнопка последнего слайда: сохранить сервер (пустое — ок) → разрешения → старт.
   Future<void> _onLastButton() async {
     if (!_permissionsOk) {
       final saved = await _saveServer();
-      if (!saved && mounted) return; // ошибка адреса — не даём дальше
+      if (!saved && mounted) return; // ошибка ввода — не даём дальше
       await _requestPermissions();
       return;
     }
@@ -119,15 +131,14 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   /// «Пропустить»: адреса не трогаем (действуют сохранённые/дефолт).
   Future<void> _skip() async {
-    await TokenStore.write('shards.onboarded', '1');
-    if (!mounted) return;
-    RestartWidget.restartApp(context);
+    await _finish();
   }
 
   @override
   Widget build(BuildContext context) {
     final last = _page == _slides.length; // слайд сервера — последний
     return Scaffold(
+      appBar: AppBar(title: const Text('Как это работает')),
       body: SafeArea(
         child: Column(
           children: [
@@ -191,7 +202,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 ),
                 TextButton(
                   onPressed: _skip,
-                  child: const Text('Пропустить'),
+                  child: const Text('Пропустить и вернуться на радар'),
                 ),
               ]),
             ),
@@ -201,7 +212,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     );
   }
 
-  /// Слайд «Сервер»: адрес REST-сервера Shards; WS считается сам.
+  /// Слайд «Сервер»: адрес REST-сервера Shards, МОЖНО ОСТАВИТЬ ПУСТЫМ
+  /// (тогда — сохранённый адрес или дефолт пилота); WS считается сам.
   Widget _serverSlide(BuildContext context) {
     final cfg = _cfg;
     return Padding(
@@ -215,8 +227,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           Text('Сервер', textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.headlineMedium),
           const SizedBox(height: 12),
-          Text('Куда подключаться за осколками. Достаточно адреса сервера: '
-              'WebSocket вычисляется сам (http→ws, https→wss, + /ws).',
+          Text('Можно пропустить: если не вводить, используется адрес по '
+              'умолчанию. WebSocket вычисляется сам (http→ws, https→wss, + /ws).',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyLarge),
           const SizedBox(height: 24),
@@ -226,15 +238,15 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
             enableSuggestions: false,
             autocorrect: false,
             decoration: InputDecoration(
-              labelText: 'Адрес сервера Shards',
-              hintText: 'http://92.242.61.243:8080',
+              labelText: 'Адрес сервера Shards — можно пропустить',
+              hintText: 'по умолчанию: http://92.242.61.243:8080',
               border: const OutlineInputBorder(),
               errorText: _serverError,
             ),
           ),
           const SizedBox(height: 12),
           // Адрес кошелька Kavery: только публичный адрес для будущих выплат;
-          // приватный ключ в приложение НЕ вводится.
+          // приватный ключ в приложение НЕ вводится. Пустое — норма.
           TextField(
             controller: _walletCtl,
             keyboardType: TextInputType.text,
@@ -242,7 +254,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
             autocorrect: false,
             decoration: InputDecoration(
               labelText: 'Адрес Kavery (0x…) — необязательно',
-              hintText: '0x + 40 hex-символов',
+              hintText: 'можно оставить пустым, ввести в профиле',
               border: const OutlineInputBorder(),
               errorText: _walletError,
               helperText: 'Для будущих выплат монет; приватный ключ вводить нельзя',
