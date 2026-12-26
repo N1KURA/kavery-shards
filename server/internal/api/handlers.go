@@ -310,6 +310,34 @@ func (d *Deps) chainBatches(w http.ResponseWriter, r *http.Request, userID strin
         writeJSON(w, http.StatusOK, map[string]any{"batches": batches})
 }
 
+// seasonGoal — GET /api/v1/season/goal: кооп-цель сезона (ТЗ 4.1 п.5).
+// «Город собрал X / N»: X — все принятые аттестации (кроме rejected,
+// pending включительно — они уйдут в батч в течение минуты), N — цель
+// сезона (SEASON_GOAL, по умолчанию 1000). me — сколько из них у этого
+// игрока (профиль: «всего аттестаций в батчах» без пагинации
+// /chain/batches). Контракт ответа: {"goal", "collected", "me"}.
+func (d *Deps) seasonGoal(w http.ResponseWriter, r *http.Request, userID string) {
+        collected, err := d.Store.CountAttestations("")
+        if err != nil {
+                writeErr(w, http.StatusInternalServerError, err)
+                return
+        }
+        mine, err := d.Store.CountAttestationsByUser(userID, "")
+        if err != nil {
+                writeErr(w, http.StatusInternalServerError, err)
+                return
+        }
+        goal := d.SeasonGoal
+        if goal <= 0 {
+                goal = 1000
+        }
+        writeJSON(w, http.StatusOK, map[string]any{
+                "goal":      goal,
+                "collected": collected,
+                "me":        mine,
+        })
+}
+
 // ── утилиты ──
 
 func atoiDefault(s string, def int) int {

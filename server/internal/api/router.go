@@ -26,8 +26,11 @@ type Deps struct {
         Store   store.Store
         Cache   store.Cache // heatmap активных игроков (memory/Redis), ТЗ 5
         Batches func(limit int) (any, error)
-        Metrics *Metrics
-        Tracker *ipTracker // «много устройств с одного IP» (ТЗ 3.5)
+        // SeasonGoal — цель кооп-цели сезона (SEASON_GOAL, по умолчанию 1000):
+        // «Город собрал X / N» в профиле (GET /api/v1/season/goal).
+        SeasonGoal int
+        Metrics    *Metrics
+        Tracker    *ipTracker // «много устройств с одного IP» (ТЗ 3.5)
 }
 
 // Metrics — счётчики в формате Prometheus (text/plain).
@@ -116,6 +119,7 @@ func (d *Deps) Handler() http.Handler {
         mux.HandleFunc("GET /api/v1/attestations/{id}", d.authed(d.attGet))
 
         mux.HandleFunc("GET /api/v1/chain/batches", d.authed(d.chainBatches))
+        mux.HandleFunc("GET /api/v1/season/goal", d.authed(d.seasonGoal))
 
         mux.HandleFunc("GET /ws", d.Hub.HandleWS)
         mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
