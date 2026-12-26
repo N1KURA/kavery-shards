@@ -23,6 +23,7 @@ import (
         "shards/internal/cache"
         "shards/internal/chainclient"
         "shards/internal/kaverytx"
+        "shards/internal/osmfetch"
         "shards/internal/spawn"
         "shards/internal/store"
         "shards/internal/store/mem"
@@ -95,16 +96,19 @@ func main() {
                 log.Printf("[shards] KAVERY_NODES не задан — батч-фиксация отключена (только PostgreSQL)")
         }
 
-        // ── OSM-источник (ТЗ 1.2, 3.1, 13): в pg-режиме — PostGIS-запросы к
-        // osm_* таблицам (парки/дворы можно, вода/трассы/стройки нельзя);
-        // в memory — глобальный динамический спавн вокруг активных игроков
-        // с базовой проверкой безопасности (работает в любом городе).
-        // Фиксированных координат в конфигурации нет; демо-центр OSM_DEMO_CENTER
-        // используется только автотестами (см. spawn_test.go, e2e).
+        // ── OSM-источник (ТЗ 1.2, 3.1, 13) ──
+        // В pg-режиме — ДИНАМИЧЕСКИЙ источник: Overpass API по bbox вокруг GPS
+        // игрока с кэшем в PostGIS (osmfetch). Фиксированных координат нет ни в
+        // конфигурации, ни в коде: спавн всегда вокруг активного игрока, и если
+        // данных OSM для его точки нет — спавна нет (fail-closed, ТЗ 13).
+        // В memory-режиме — базовая проверка безопасности (dev/тесты).
         var osm spawn.OSMSource
         if pgStore, ok := st.(*pg.Store); ok {
-                osm = pg.NewOSMSource(pgStore)
-                log.Printf("[shards] OSM-фильтр: PostGIS (osm_pedestrian_zones / osm_exclusions / osm_footways)")
+                src := pg.NewOSMSource(pgStore)
+                fetch := osmfetch.New(cfg.overpassURLs, pgStore, cfg.overpassTTL)
+                src.SetPreparer(fetch)
+                osm = src
+                log.Printf("[shards] OSM-фильтр: PostGIS + динамический Overpass (bbox вокруг игрока, кэш в PostGIS, %d эндпоинта)", len(cfg.overpassURLs))
         } else {
                 osm = &spawn.BasicChecker{}
                 log.Printf("[shards] OSM-фильтр: базовая проверка (STORE=memory) — динамический спавн вокруг GPS активных игроков; полный OSM — pg-режим")
@@ -173,6 +177,8 @@ type config struct {
         batchMax      int
         rewardNit     int64
         partnerMult   float64
+        overpassURLs  []string
+        overpassTTL   time.Duration
 }
 
 func loadConfig() config {
@@ -180,7 +186,7 @@ func loadConfig() config {
                 port:          env("SHARDS_PORT", "8080"),
                 storeMode:     strings.ToLower(env("STORE", "memory")),
                 databaseURL:   env("DATABASE_URL", ""),
-                migrate:       env("MIGRATE", "true") == "true",
+                migrate:       envBool("MIGRATE", true),
                 cacheMode:     strings.ToLower(env("CACHE", "memory")),
                 redisAddr:     env("REDIS_ADDR", "localhost:6379"),
                 jwtSecret:     env("JWT_SECRET", ""),
@@ -189,6 +195,12 @@ func loadConfig() config {
                 partnerMult:   atofDefault(env("PARTNER_MULT", "3.0"), 3.0),
                 batchInterval: time.Minute,
                 batchMax:      atoiDefault(env("BATCH_MAX", "200"), 200),
+                overpassTTL:   DefaultDuration(env("OVERPASS_TTL", "168h"), osmfetch.DefaultTTL),
+        }
+        for _, part := range strings.Split(env("OVERPASS_URL", strings.Join(osmfetch.DefaultEndpoints, ",")), ",") {
+                if part = strings.TrimSpace(part); part != "" {
+                        c.overpassURLs = append(c.overpassURLs, part)
+                }
         }
         if v := env("BATCH_INTERVAL", "1m"); v != "" {
                 if d, err := time.ParseDuration(v); err == nil && d > time.Second {
@@ -213,6 +225,28 @@ func loadConfig() config {
 func env(key, def string) string {
         if v := os.Getenv(key); v != "" {
                 return v
+        }
+        return def
+}
+
+// envBool — булево окружение: 1/true/yes/on (регистронезависимо).
+func envBool(key string, def bool) bool {
+        v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+        switch v {
+        case "":
+                return def
+        case "1", "true", "yes", "on":
+                return true
+        case "0", "false", "no", "off":
+                return false
+        }
+        return def
+}
+
+// DefaultDuration — разбор длительности с фоллбеком.
+func DefaultDuration(s string, def time.Duration) time.Duration {
+        if d, err := time.ParseDuration(s); err == nil && d > 0 {
+                return d
         }
         return def
 }
