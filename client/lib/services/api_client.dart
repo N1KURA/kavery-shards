@@ -72,7 +72,7 @@ class ApiClient {
   /// не привязан. Только публичный адрес; приватный ключ не хранится.
   Future<String?> get kaveryAddress => TokenStore.read(kaveryAddressKey);
 
-  /// Запомнить адрес кошелька локально (уходит на сервер при следующей
+  /// Запомнить адрес кошелька Kavery (TokenStore) локально (уходит на сервер при следующей
   /// перерегистрации device_id).
   Future<bool> saveKaveryAddress(String addr) =>
       TokenStore.write(kaveryAddressKey, addr);
@@ -221,19 +221,26 @@ class ApiClient {
 
   // ── Attestations (ТЗ 3.2, 6) ──
 
+  /// [traceIncomplete] — MVP-фоллбек (ТЗ-Архимед п.3): датчики недоступны
+  /// или стримы не дали ≥3 точек. Подача уходит с флагом вместо отказа —
+  /// сервер принимает её (attestation.Request.TraceIncomplete), а не
+  /// отклоняет «sensor_trace не прошёл проверку» до награды.
   Future<Map<String, dynamic>> attest({
     required String spawnId,
     required GeoPoint point,
     required String deviceAttestation,
     required List<Map<String, dynamic>> sensorTrace,
+    bool traceIncomplete = false,
   }) async {
-    return _call('POST', '/api/v1/attestations', body: {
+    final body = <String, dynamic>{
       'spawn_id': spawnId,
       'timestamp': DateTime.now().millisecondsSinceEpoch,
       'point': point.toJson(),
       'device_attestation': deviceAttestation,
       'sensor_trace': sensorTrace,
-    });
+    };
+    if (traceIncomplete) body['trace_incomplete'] = true;
+    return _call('POST', '/api/v1/attestations', body: body);
   }
 
   // ── Chain (ТЗ 6) ──
