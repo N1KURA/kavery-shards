@@ -52,7 +52,7 @@ class CompassService {
       _gz = _ema(_gz, e.z);
       _gravityReady = true;
       _recompute();
-    });
+    }, onError: (_) {/* нет датчиков/плагина — стрелка просто не двигается */});
     _magSub = magnetometerEventStream(samplingPeriod: const Duration(milliseconds: 50))
         .listen((e) {
       _mx = _ema(_mx, e.x);
@@ -60,7 +60,7 @@ class CompassService {
       _mz = _ema(_mz, e.z);
       _magReady = true;
       _recompute();
-    });
+    }, onError: (_) {/* нет магнитометра — держим прежний азимут */});
   }
 
   void stop() {
