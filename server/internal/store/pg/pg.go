@@ -46,6 +46,9 @@ func Open(dsn string, needMigrate bool) (*Store, error) {
 
 func (s *Store) Close() error { s.pool.Close(); return nil }
 
+// Pool — доступ к pgx-пулу для служебных слоёв (osmfetch: кэш OSM-выгрузок).
+func (s *Store) Pool() *pgxpool.Pool { return s.pool }
+
 // Migrate — схема MVP-1 идентична migrations/0001_init.sql (минимальный набор
 // для поднятия «с нуля» без psql; PostGIS-расширение должно быть установлено).
 func (s *Store) Migrate() error {
@@ -123,7 +126,9 @@ func (s *Store) Migrate() error {
                         count INT NOT NULL DEFAULT 0,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                         PRIMARY KEY (user_id, window))`,
-                // OSM-слой (ТЗ 5): заполняется osm2pgsql-пайплайном (scripts/osm_import.sh).
+                // OSM-слой (ТЗ 5): пустые таблицы — валидное состояние (ТЗ 13:
+                // нет данных для точки — нет спавна). Заполнение — динамический
+                // osmfetch (Overpass по bbox вокруг игрока) либо osm_import.sh.
                 `CREATE TABLE IF NOT EXISTS osm_pedestrian_zones (
                         osm_zone_id TEXT PRIMARY KEY,
                         geom GEOMETRY(Geometry, 4326) NOT NULL,
@@ -138,6 +143,15 @@ func (s *Store) Migrate() error {
                         way_id BIGINT PRIMARY KEY,
                         geom GEOMETRY(LineString, 4326) NOT NULL)`,
                 `CREATE INDEX IF NOT EXISTS osm_foot_gix ON osm_footways USING GIST (geom)`,
+                // Динамическая выгрузка OSM (osmfetch): отметки «вокруг точки
+                // выгружены свежие данные». Bbox всегда строится вокруг GPS
+                // игрока — фиксированных координат нет.
+                `CREATE TABLE IF NOT EXISTS osm_fetches (
+                        id BIGSERIAL PRIMARY KEY,
+                        center GEOMETRY(Point, 4326) NOT NULL,
+                        radius_m INT NOT NULL,
+                        fetched_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+                `CREATE INDEX IF NOT EXISTS osm_fetches_gix ON osm_fetches USING GIST (center)`,
         }
         for _, q := range stmts {
                 if _, err := s.pool.Exec(s.ctx, q); err != nil {
