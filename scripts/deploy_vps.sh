@@ -3,13 +3,16 @@
 # Развёртывание сервера Shards на Linux VPS (пилот: VPS 92.242.61.243).
 #
 # Что делает (идемпотентно — можно запускать повторно):
-#   [1/6] ставит Go 1.22, если его нет (tarball с go.dev, PATH через .bashrc)
-#   [2/6] собирает server/ → /opt/kavery-shards/shards + kavery-keygen
-#   [3/6] генерирует ключ сервера Shards (если ещё нет) → server_key.hex
-#   [4/6] пишет /opt/kavery-shards/shards.env (STORE=memory — спавн вокруг
-#         GPS активных игроков, фиксированных координат нет)
-#   [5/6] ставит systemd-юнит shards.service (0.0.0.0:8080) и запускает
-#   [6/6] проверяет баланс адреса и печатает команду пополнения (≥1 нит)
+#   [1/7] ставит Go 1.22, если его нет (tarball с go.dev, PATH через .bashrc)
+#   [2/7] собирает server/ → /opt/kavery-shards/shards + kavery-keygen
+#   [3/7] генерирует ключ сервера Shards (если ещё нет) → server_key.hex
+#   [4/7] ставит PostgreSQL+PostGIS и Redis (системно), создаёт БД/пользователя
+#         shards, включает расширение postgis, лёгкий тюнинг под VPS 1 ГБ
+#   [5/7] пишет /opt/kavery-shards/shards.env (STORE=postgres, CACHE=redis,
+#         MIGRATE=1 — данные переживают рестарт; спавн вокруг GPS активных
+#         игроков, фиксированных координат нет, OSM — динамически Overpass)
+#   [6/7] ставит systemd-юнит shards.service (0.0.0.0:8080, After=pg,redis)
+#   [7/7] проверяет баланс адреса и печатает команду пополнения (≥1 нит)
 #
 # Запуск (в корне репозитория на VPS):
 #   sudo ./scripts/deploy_vps.sh
@@ -37,9 +40,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_DIR=$REPO_ROOT/server
 [ -d "$SERVER_DIR" ] || { echo "✗ Не найден $SERVER_DIR — запускай из корня репозитория"; exit 1; }
 
-# ── [1/6] Go ────────────────────────────────────────────────────────────
+# ── [1/7] Go ────────────────────────────────────────────────────────────
 if ! command -v go >/dev/null 2>&1; then
-  echo "[1/6] Ставлю Go $GO_VERSION…"
+  echo "[1/7] Ставлю Go $GO_VERSION…"
   ARCH=$(uname -m)
   case $ARCH in
     x86_64) GA=amd64 ;;
@@ -52,22 +55,22 @@ if ! command -v go >/dev/null 2>&1; then
   grep -q '/usr/local/go/bin' /root/.bashrc 2>/dev/null || \
     echo 'export PATH=$PATH:/usr/local/go/bin' >> /root/.bashrc
 else
-  echo "[1/6] Go уже есть: $(go version)"
+  echo "[1/7] Go уже есть: $(go version)"
   export PATH=$PATH:/usr/local/go/bin
 fi
 
-# ── [2/6] Сборка ────────────────────────────────────────────────────────
-echo "[2/6] Собираю сервер Shards…"
+# ── [2/7] Сборка ────────────────────────────────────────────────────────
+echo "[2/7] Собираю сервер Shards…"
 mkdir -p "$APP_DIR"
 (cd "$SERVER_DIR" \
   && go build -o "$APP_DIR/shards" ./cmd/shards \
   && go build -o "$APP_DIR/kavery-keygen" ./cmd/kavery-keygen)
 echo "      бинарники: $APP_DIR/shards, $APP_DIR/kavery-keygen"
 
-# ── [3/6] Ключ сервера Shards (НЕ валидаторский, ТЗ 11.2) ───────────────
+# ── [3/7] Ключ сервера Shards (НЕ валидаторский, ТЗ 11.2) ───────────────
 FRESH_KEY=0
 if [ ! -s "$KEY_FILE" ]; then
-  echo "[3/6] Генерирую ключ сервера Shards…"
+  echo "[3/7] Генерирую ключ сервера Shards…"
   OUT=$("$APP_DIR/kavery-keygen")
   KEY=$(printf '%s\n' "$OUT" | sed -n 's/^SERVER_KEY_HEX=//p')
   ADDR=$(printf '%s\n' "$OUT" | sed -n 's/^SERVER_ADDR=//p')
@@ -75,22 +78,65 @@ if [ ! -s "$KEY_FILE" ]; then
   chmod 600 "$KEY_FILE"
   FRESH_KEY=1
 else
-  echo "[3/6] Ключ уже есть: $KEY_FILE"
+  echo "[3/7] Ключ уже есть: $KEY_FILE"
   KEY=$(sed -n 1p "$KEY_FILE")
   ADDR=$(sed -n 2p "$KEY_FILE")
 fi
 
-# ── [4/6] env-файл ──────────────────────────────────────────────────────
+# ── [4/7] PostgreSQL+PostGIS и Redis (системно; данные переживают рестарт) ─
+echo "[4/7] Ставлю PostgreSQL+PostGIS и Redis…"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends postgresql postgresql-contrib postgresql-postgis redis-server
+PG_VERSION="$(ls /etc/postgresql | head -1)"
+systemctl enable --now postgresql >/dev/null 2>&1 || true
+systemctl enable --now redis-server >/dev/null 2>&1 || true
+
+# Пользователь и БД shards (пароль генерируется один раз и кладётся в env).
+PG_PW_FILE=$APP_DIR/pg_password
+if [ ! -s "$PG_PW_FILE" ]; then
+  head -c 24 /dev/urandom | base64 | tr -d '+/=' > "$PG_PW_FILE"
+  chmod 600 "$PG_PW_FILE"
+fi
+PG_PW=$(cat "$PG_PW_FILE")
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='shards'" 2>/dev/null | grep -q 1; then
+  sudo -u postgres psql -c "CREATE ROLE shards LOGIN PASSWORD '${PG_PW}'"
+fi
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='shards'" 2>/dev/null | grep -q 1; then
+  sudo -u postgres createdb -O shards shards
+fi
+# Расширение postgis требует суперпользователя — создаём заранее (идемпотентно).
+sudo -u postgres psql -d shards -c "CREATE EXTENSION IF NOT EXISTS postgis" >/dev/null 2>&1 || true
+
+# Лёгкий тюнинг под VPS 1 ГБ (рядом живёт узел Kavery и другие службы).
+cat > "/etc/postgresql/${PG_VERSION}/main/conf.d/shards.conf" <<EOF
+# Kavery Shards: профиль для VPS 1 ГБ
+shared_buffers = 32MB
+max_connections = 15
+effective_cache_size = 128MB
+work_mem = 4MB
+maintenance_work_mem = 32MB
+EOF
+systemctl restart postgresql 2>/dev/null || true
+# Redis: локальный, ограничение памяти (nullifier-кэш дублируется в PostgreSQL).
+sed -i 's/^# *maxmemory <bytes>/maxmemory 64mb/; s/^# *maxmemory-policy noeviction/maxmemory-policy allkeys-lru/' /etc/redis/redis.conf 2>/dev/null || true
+systemctl restart redis-server 2>/dev/null || true
+
+# ── [5/7] env-файл ──────────────────────────────────────────────────────
 if [ ! -s "$ENV_FILE" ]; then
-  echo "[4/6] Пишу $ENV_FILE…"
+  echo "[5/7] Пишу $ENV_FILE…"
   JWT=$(head -c 32 /dev/urandom | base64 | tr -d '+/=')
   cat > "$ENV_FILE" <<EOF
 # Kavery Shards — конфиг (systemd EnvironmentFile)
 # Спавн глобальный и динамический: вокруг GPS активных игроков;
-# фиксированных координат в конфиге нет.
+# фиксированных координат в конфиге нет. OSM — динамически Overpass
+# (bbox вокруг игрока, кэш в PostGIS). Данные — в PostgreSQL/Redis.
 SHARDS_PORT=$SHARDS_PORT
-STORE=memory
-CACHE=memory
+STORE=postgres
+DATABASE_URL=postgres://shards:${PG_PW}@127.0.0.1:5432/shards
+MIGRATE=1
+CACHE=redis
+REDIS_ADDR=127.0.0.1:6379
 JWT_SECRET=$JWT
 SERVER_KEY_HEX=$KEY
 KAVERY_NODES=$KAVERY_NODES
@@ -98,17 +144,17 @@ BATCH_INTERVAL=1m
 EOF
   chmod 600 "$ENV_FILE"
 else
-  echo "[4/6] $ENV_FILE уже есть — обновляю только SERVER_KEY_HEX"
+  echo "[5/7] $ENV_FILE уже есть — обновляю только SERVER_KEY_HEX"
   sed -i "s/^SERVER_KEY_HEX=.*/SERVER_KEY_HEX=$KEY/" "$ENV_FILE"
 fi
 
-# ── [5/6] systemd ───────────────────────────────────────────────────────
-echo "[5/6] Ставлю systemd-юнит и запускаю…"
+# ── [6/7] systemd ───────────────────────────────────────────────────────
+echo "[6/7] Ставлю systemd-юнит и запускаю…"
 cat > "/etc/systemd/system/$SERVICE" <<EOF
 [Unit]
 Description=Kavery Shards server (MVP-1)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
 
 [Service]
 EnvironmentFile=$ENV_FILE
@@ -127,7 +173,7 @@ systemctl enable --now "$SERVICE" >/dev/null 2>&1
 sleep 2
 systemctl --no-pager -l status "$SERVICE" | head -12 || true
 
-# ── [6/6] Баланс + инструкция пополнения ────────────────────────────────
+# ── [7/7] Баланс + инструкция пополнения ────────────────────────────────
 # Правило узла Kavery: сумма перевода > 0. Батч = самоперевод сервера
 # amount=1 нит, fee=0 → баланс адреса должен быть ≥ 1 нит.
 BAL=$(curl -sS -m 10 "${KAVERY_NODES}/api/address/${ADDR}" 2>/dev/null | \
