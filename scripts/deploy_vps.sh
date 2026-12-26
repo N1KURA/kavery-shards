@@ -6,7 +6,8 @@
 #   [1/6] ставит Go 1.22, если его нет (tarball с go.dev, PATH через .bashrc)
 #   [2/6] собирает server/ → /opt/kavery-shards/shards + kavery-keygen
 #   [3/6] генерирует ключ сервера Shards (если ещё нет) → server_key.hex
-#   [4/6] пишет /opt/kavery-shards/shards.env (STORE=memory, демо-парк OSM)
+#   [4/6] пишет /opt/kavery-shards/shards.env (STORE=memory — спавн вокруг
+#         GPS активных игроков, фиксированных координат нет)
 #   [5/6] ставит systemd-юнит shards.service (0.0.0.0:8080) и запускает
 #   [6/6] проверяет баланс адреса и печатает команду пополнения (≥1 нит)
 #
@@ -16,7 +17,6 @@
 # Переменные окружения (можно переопределить перед запуском):
 #   KAVERY_NODES=http://92.242.61.243:7000   узел Kavery для батчей
 #       (если узел на этом же VPS — быстрее http://127.0.0.1:7000)
-#   OSM_DEMO_CENTER="55.75,37.61"            демо-парк ~1 км вокруг точки
 #   SHARDS_PORT=8080                          порт (телефон: http://IP_VPS:8080)
 #
 # Телефон подключается по адресу: http://92.242.61.243:8080
@@ -30,7 +30,6 @@ SERVICE=shards.service
 GO_VERSION=1.22.12
 
 KAVERY_NODES="${KAVERY_NODES:-http://92.242.61.243:7000}"
-OSM_DEMO_CENTER="${OSM_DEMO_CENTER:-55.75,37.61}"
 SHARDS_PORT="${SHARDS_PORT:-8080}"
 
 [ "$(id -u)" = 0 ] || { echo "✗ Запускай от root: sudo ./scripts/deploy_vps.sh"; exit 1; }
@@ -38,7 +37,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_DIR=$REPO_ROOT/server
 [ -d "$SERVER_DIR" ] || { echo "✗ Не найден $SERVER_DIR — запускай из корня репозитория"; exit 1; }
 
-# ── [1/6] Go ────────────────────────────────────────────────────────────────
+# ── [1/6] Go ────────────────────────────────────────────────────────────
 if ! command -v go >/dev/null 2>&1; then
   echo "[1/6] Ставлю Go $GO_VERSION…"
   ARCH=$(uname -m)
@@ -57,7 +56,7 @@ else
   export PATH=$PATH:/usr/local/go/bin
 fi
 
-# ── [2/6] Сборка ────────────────────────────────────────────────────────────
+# ── [2/6] Сборка ────────────────────────────────────────────────────────
 echo "[2/6] Собираю сервер Shards…"
 mkdir -p "$APP_DIR"
 (cd "$SERVER_DIR" \
@@ -65,7 +64,7 @@ mkdir -p "$APP_DIR"
   && go build -o "$APP_DIR/kavery-keygen" ./cmd/kavery-keygen)
 echo "      бинарники: $APP_DIR/shards, $APP_DIR/kavery-keygen"
 
-# ── [3/6] Ключ сервера Shards (НЕ валидаторский, ТЗ 11.2) ───────────────────
+# ── [3/6] Ключ сервера Shards (НЕ валидаторский, ТЗ 11.2) ───────────────
 FRESH_KEY=0
 if [ ! -s "$KEY_FILE" ]; then
   echo "[3/6] Генерирую ключ сервера Shards…"
@@ -81,19 +80,20 @@ else
   ADDR=$(sed -n 2p "$KEY_FILE")
 fi
 
-# ── [4/6] env-файл ──────────────────────────────────────────────────────────
+# ── [4/6] env-файл ──────────────────────────────────────────────────────
 if [ ! -s "$ENV_FILE" ]; then
   echo "[4/6] Пишу $ENV_FILE…"
   JWT=$(head -c 32 /dev/urandom | base64 | tr -d '+/=')
   cat > "$ENV_FILE" <<EOF
 # Kavery Shards — конфиг (systemd EnvironmentFile)
+# Спавн глобальный и динамический: вокруг GPS активных игроков;
+# фиксированных координат в конфиге нет.
 SHARDS_PORT=$SHARDS_PORT
 STORE=memory
 CACHE=memory
 JWT_SECRET=$JWT
 SERVER_KEY_HEX=$KEY
 KAVERY_NODES=$KAVERY_NODES
-OSM_DEMO_CENTER=$OSM_DEMO_CENTER
 BATCH_INTERVAL=1m
 EOF
   chmod 600 "$ENV_FILE"
@@ -102,7 +102,7 @@ else
   sed -i "s/^SERVER_KEY_HEX=.*/SERVER_KEY_HEX=$KEY/" "$ENV_FILE"
 fi
 
-# ── [5/6] systemd ───────────────────────────────────────────────────────────
+# ── [5/6] systemd ───────────────────────────────────────────────────────
 echo "[5/6] Ставлю systemd-юнит и запускаю…"
 cat > "/etc/systemd/system/$SERVICE" <<EOF
 [Unit]
@@ -127,7 +127,7 @@ systemctl enable --now "$SERVICE" >/dev/null 2>&1
 sleep 2
 systemctl --no-pager -l status "$SERVICE" | head -12 || true
 
-# ── [6/6] Баланс + инструкция пополнения ────────────────────────────────────
+# ── [6/6] Баланс + инструкция пополнения ────────────────────────────────
 # Правило узла Kavery: сумма перевода > 0. Батч = самоперевод сервера
 # amount=1 нит, fee=0 → баланс адреса должен быть ≥ 1 нит.
 BAL=$(curl -sS -m 10 "${KAVERY_NODES}/api/address/${ADDR}" 2>/dev/null | \
@@ -148,7 +148,7 @@ if [ "$BAL" -lt 1 ]; then
   echo ""
   echo "  (--key 1 — встроенный dev-ключ узла с genesis-балансом;"
   echo "   свой аккаунт: --key <hex32 приватного ключа>;"
-  echo "   --amount 0.001 KERY = 1000 нит; restарт сервера не нужен —"
+  echo "   --amount 0.001 KERY = 1000 нит; рестарт сервера не нужен —"
   echo "   батчер сам начнёт фиксировать после пополнения)"
 fi
 echo ""
