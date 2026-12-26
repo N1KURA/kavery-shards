@@ -14,9 +14,9 @@ dependencies:
   web_socket_channel: ^3.0.0 # WSS /ws (ТЗ 3.6)
   geolocator: ^13.0.1       # геолокация (ТЗ 4.2)
   sensors_plus: ^6.1.1      # акселерометр/гироскоп/магнитометр — сенсорная трасса
-  flutter_secure_storage: ^9.2.2 # device_id UUID v4 (ТЗ 3.3)
-  shared_preferences: ^2.2.3 # фоллбек хранения токена/device_id, если Keystore недоступен
-  uuid: ^4.4.0              # генерация device_id (ТЗ 3.3)
+  shared_preferences: ^2.2.3 # device_id + токены сессии (финальный список п.2:
+                             # flutter_secure_storage убран — падал/терял токен
+                             # на Android; TokenStore = prefs + память)
   # flutter_compass: ^0.8.0 — ТРЕБУЕТ NDK/CMake (jni); в песочнице отключён:
   # раскомментируйте для release-сборки на машине с Android NDK.
 
