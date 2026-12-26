@@ -453,6 +453,40 @@ func (s *Store) CountAttestationsSince(userID string, since time.Time) (int, err
         return n, err
 }
 
+// CountAttestations — всего принятых аттестаций по статусу (кооп-цель
+// сезона, /api/v1/season/goal). status="" — все принятые (кроме rejected);
+// иначе — только аттестации с этим статусом («pending»/«batched»).
+func (s *Store) CountAttestations(status string) (int, error) {
+        if status == "" {
+                var n int
+                err := s.pool.QueryRow(s.ctx,
+                        `SELECT count(*) FROM attestations WHERE status<>$1`,
+                        model.AttStatusRejected).Scan(&n)
+                return n, err
+        }
+        var n int
+        err := s.pool.QueryRow(s.ctx,
+                `SELECT count(*) FROM attestations WHERE status=$1`, status).Scan(&n)
+        return n, err
+}
+
+// CountAttestationsByUser — то же по одному игроку (профиль: «всего
+// аттестаций в батчах», без ограничения limit пагинации).
+func (s *Store) CountAttestationsByUser(userID, status string) (int, error) {
+        if status == "" {
+                var n int
+                err := s.pool.QueryRow(s.ctx,
+                        `SELECT count(*) FROM attestations WHERE user_id=$1 AND status<>$2`,
+                        userID, model.AttStatusRejected).Scan(&n)
+                return n, err
+        }
+        var n int
+        err := s.pool.QueryRow(s.ctx,
+                `SELECT count(*) FROM attestations WHERE user_id=$1 AND status=$2`,
+                userID, status).Scan(&n)
+        return n, err
+}
+
 func (s *Store) SetAttestationIncluded(batchID int64, at time.Time, blockHeight int64) error {
         _, err := s.pool.Exec(s.ctx,
                 `UPDATE batches SET included_at=$2, block_height=$3 WHERE id=$1`, batchID, at, blockHeight)
