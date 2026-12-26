@@ -13,8 +13,11 @@ CREATE TABLE IF NOT EXISTS users (
     flags          TEXT[]      NOT NULL DEFAULT '{}',       -- анти-фрод флаги (ТЗ 3.5)
     shadow_ban     BOOLEAN     NOT NULL DEFAULT FALSE,      -- ≥3 флагов (ТЗ 3.5)
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    radar_radius_m INT         NOT NULL DEFAULT 300         -- 200–500 м (ТЗ 3.4)
+    radar_radius_m INT         NOT NULL DEFAULT 300,        -- 200–500 м (ТЗ 3.4)
+    kavery_address TEXT        NOT NULL DEFAULT ''          -- адрес кошелька Kavery (0x + 40 hex; приватный ключ не хранится)
 );
+-- Для БД, поднятых до появления кошелька:
+ALTER TABLE users ADD COLUMN IF NOT EXISTS kavery_address TEXT NOT NULL DEFAULT '';
 
 -- Осколки (спавны). Точка — PostGIS (индекс по активным).
 CREATE TABLE IF NOT EXISTS spawns (
