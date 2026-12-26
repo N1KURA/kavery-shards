@@ -9,7 +9,7 @@ live-интеграция с реальным узлом Kavery 1.5.11.12**.
 | ТЗ | Реализация | Где |
 |---|---|---|
 | 3.1 Spawn Service | кольцо 150–500 м, OSM-фильтры, анти-кластер >200 м, nullifier-фильтр точки, скоринг (голодная/партнёрская зона, близость), топ-10, commit-reveal (seed_server/seed_server_hash/seed_final), TTL 10–15 мин, лимиты ≤3/игрок и ≤20/район·час, раскрытие seed после подписания | `server/internal/spawn/` |
-| 1.2/3.1/13 PostGIS-фильтр | pg-реализация OSMSource: `ST_Contains` по `osm_pedestrian_zones`, `ST_Intersects` по `osm_exclusions` (вода/ж/д/трасса/стройка/промзона/частные/военные), KNN + `ST_ClosestPoint` по `osm_footways`; fail-safe: ошибка БД = «исключено» | `server/internal/store/pg/osm.go` |
+| 1.2/3.1/13 PostGIS-фильтр | pg-реализация OSMSource: `ST_Contains` по `osm_pedestrian_zones` (или пешая линия ближе 15 м), `ST_Intersects` по `osm_exclusions` (вода/ж/д/трасса/стройка/промзона/частные/военные), KNN + `ST_ClosestPoint` по `osm_footways`; fail-safe: ошибка БД = «исключено»; данные — динамический osmfetch (Overpass по bbox вокруг игрока, кэш в PostGIS) | `server/internal/store/pg/osm.go`, `server/internal/osmfetch/` |
 | 3.2 Attestation Service | проверки по порядку: спавн активен/TTL → timestamp → ≤30 м → device attestation → sensor_trace (≥3 точек, dist ≤ 2 м/с·dt, датчики) → nullifier (серверный: H(сид игрока‖хеш точки), PG unique + Redis TTL 24 ч) → rate limit ≤6/ч ≤30/день → anti-fraud score | `server/internal/attestation/` |
 | 3.3 Auth Service | регистрация по device_id (UUID v4, валидация) + device attestation (фоллбек basic для APK вне Play), JWT access 15 мин / refresh 30 дней, повторная регистрация возвращает того же игрока | `server/internal/auth/` |
 | 3.4 User Service | GET /me, PATCH /me/wallet (адрес Kavery 0x+40hex), PATCH /me/settings (200–500 м), GET /me/attestations | `server/internal/api/handlers.go` |
@@ -90,8 +90,9 @@ Live-тест поймал и зафиксировал **3 реальных ра
 ```bash
 sudo ./scripts/deploy_vps.sh
 # соберёт server/, сгенерирует ключ, запустит systemd-юнит shards.service
-# на 0.0.0.0:8080 (KAVERY_NODES=http://92.242.61.243:7000, STORE=memory —
-# динамический спавн вокруг GPS активных игроков) и напечатает команду
+# на 0.0.0.0:8080: STORE=postgres, CACHE=redis, MIGRATE=1 (PostgreSQL+PostGIS
+# и Redis ставятся скриптом) — данные переживают рестарт; спавн вокруг GPS
+# активных игроков, OSM — динамически через Overpass. Напечатает команду
 # пополнения.
 ```
 Правило узла «сумма > 0»: батч — самоперевод сервера на 1 нит (fee=0), поэтому
@@ -115,8 +116,8 @@ curl localhost:8080/health
 ```
 Спавн глобальный и динамический: осколки появляются в кольце 150–500 м вокруг
 GPS активных игроков (любой город/страна); игроки одного района видят одни и
-те же точки (heatmap активных, ТЗ 5). Фиксированных координат в конфигах нет;
-демо-центр используется только автотестами.
+те же точки (heatmap активных в Redis, TTL 15 мин, ТЗ 5). Фиксированных
+координат нет нигде — ни в конфигах, ни в коде.
 
 ### Docker Compose (PostgreSQL+PostGIS, Redis, сервер):
 ```bash
@@ -137,13 +138,28 @@ kavery node --name n1 --key 1 --validators-exact <адрес_ключа_1> --api
 KAVERY_LIVE_URL=http://127.0.0.1:17000 KAVERY_LIVE_KEY=<SERVER_KEY_HEX> go test ./live/ -v
 ```
 
+### Динамический OSM-источник (pg-режим, ТЗ 1.2/3.1/13):
+При каждом скане сервер строит bbox ВОКРУГ GPS игрока и, если район ещё не
+в кэше, тянет пешую сеть/зоны/исключения из Overpass API и заливает их в
+PostGIS (osm_pedestrian_zones / osm_exclusions / osm_footways / osm_fetches).
+Данные живут в БД (TTL по умолчанию 7 дней) и переживают рестарт. Если OSM-
+данных для точки нет (Overpass недоступен/район без пешей сети) — спавна нет
+(fail-closed). Фиксированных координат нет ни в env, ни в коде.
+Разовое предзаполнение района (по желанию):
+```bash
+DATABASE_URL=postgres://… ./scripts/osm_import.sh <lat> <lng> [radius_m]
+```
+
 ### Переменные окружения сервера
-`SHARDS_PORT` (8080), `STORE` (memory|postgres), `DATABASE_URL`, `MIGRATE`,
-`CACHE` (memory|redis), `REDIS_ADDR`, `JWT_SECRET` (≥32), `SERVER_KEY_HEX`,
+`SHARDS_PORT` (8080), `STORE` (memory|postgres), `DATABASE_URL`,
+`MIGRATE` (1|true — автопрогон миграций при старте), `CACHE` (memory|redis),
+`REDIS_ADDR`, `JWT_SECRET` (≥32), `SERVER_KEY_HEX`,
 `KAVERY_NODES` (`n1=http://…:7000,n2=http://…:7000`), `BATCH_INTERVAL` (1m),
-`BATCH_MAX` (200), `REWARD_NIT` (1000000 = 1 монета), `PARTNER_MULT` (3.0).
-Фиксированных гео-координат среди переменных нет (OSM_DEMO_CENTER — только
-внутри автотестов).
+`BATCH_MAX` (200), `REWARD_NIT` (1000000 = 1 монета), `PARTNER_MULT` (3.0),
+`OVERPASS_URL` (эндпоинты Overpass через запятую; встроенный список зеркал —
+по умолчанию), `OVERPASS_TTL` (168h — срок годности выгрузки в PostGIS).
+Фиксированных гео-координат среди переменных нет и не было в проде:
+спавн всегда вокруг GPS каждого активного игрока.
 
 ### Flutter-клиент
 `client/` — lib/ + pubspec + Android-обёртки (Gradle с ограничением -Xmx1G).
@@ -173,11 +189,14 @@ AndroidManifest (`client/android/app/src/main/AndroidManifest.xml`):
 при переезде на https+домен вернуть false). CI проверяет эти строки
 grep-шагом ДО сборки.
 
-Компас работает БЕЗ flutter_compass/NDK: `lib/services/compass_service.dart`
-считает азимут из магнитометра + акселерометра (sensors_plus, формула
-SensorManager.getOrientation из AOSP: azimuth = atan2(R[1], R[4]), EMA-сглаживание,
-защита от магнитных помех). Стрелка радара живая. Возвращать flutter_compass
-НЕ требуется. Пакет `path_provider_android` запинен на 2.2.10
+Компас работает БЕЗ flutter_compass/NDK и без новых плагинов: MainActivity
+через EventChannel «kavery/orientation» стримит нативный TYPE_ROTATION_VECTOR
+(fused-сенсор, tilt-компенсация внутри, проверка accuracy),
+`lib/services/compass_service.dart` строит матрицу ровно как
+SensorManager.getRotationMatrixFromVector (AOSP) и считает азимут
+atan2(R[1], R[4]); fallback — магнитометр+акселерометр (та же AOSP-математика);
+круговая EMA, guard скачков, при недоступном/неточном компасе радар уходит в
+north-up с предупреждением. Пакет `path_provider_android` запинен на 2.2.10
 (dependency_overrides) — версии 2.3+ тянут jni/CMake/NDK, которые не нужны.
 Push (FCM/APNs) — закомментированы в pubspec до google-services.json (ТЗ 4.2);
 MVP-1 доставляет события через WS.
@@ -186,9 +205,10 @@ MVP-1 доставляет события через WS.
 
 - Этап 1.5 (минт, TxKind::Reward) — после выравнивания сети n1/n2 (ТЗ 8).
 - Плей-интегрити серверная верификация (Integrity Verdict API) — заглушка basic.
-- Прогон `scripts/osm_import.sh` на РЕАЛЬНОМ городе и подключение KAVERY_NODES —
-  на инфраструктуре владельца; тест безопасности готов (см. ниже), нужен только
-  живой PostGIS из docker-compose.
+- Динамический OSM-флоу (Overpass → PostGIS) прогнан на тестовых точках
+  нескольких городов через e2e; предзаполнение района — `scripts/osm_import.sh`
+  (его прогон на РЕАЛЬНОМ городе — на инфраструктуре владельца, нужен живой
+  PostGIS).
 - iOS-обёртка (Android-обёртки сгенерированы, APK собирается), FCM/APNs,
   Prometheus/Grafana/Sentry (Этап 4).
 
@@ -210,7 +230,8 @@ MVP-1 доставляет события через WS.
 kavery-shards (репозиторий, ветка main)
 ├── README.md                 ← этот файл
 ├── README_USER.md            ← «Запуск за 5 шагов» + инструкции владельца
-├── .github/workflows/        ← CI: go vet/test + сборка APK из client/ (артефакт+sha256)
+├── .github/workflows/        ← CI: go vet/test + сборка APK из client/
+│                               (артефакты: kavery-shards-apk + kavery-shards-src)
 ├── docker-compose.yml        ← PostGIS + Redis + сервер (прод)
 ├── migrations/0001_init.sql  ← схема ТЗ 5
 ├── scripts/
