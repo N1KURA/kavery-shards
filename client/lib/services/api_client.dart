@@ -251,6 +251,15 @@ class ApiClient {
     return list.map((e) => Batch.fromJson(e as Map<String, dynamic>)).toList();
   }
 
+  // ── Season (ТЗ 4.1 п.5: кооп-цель сезона «Город собрал X / N») ──
+
+  /// Прогресс кооп-цели сезона: сколько город собрал всего, сколько из
+  /// этого у текущего игрока, какая цель (SEASON_GOAL сервера).
+  Future<SeasonGoal> seasonGoal() async {
+    final out = await _call('GET', '/api/v1/season/goal');
+    return SeasonGoal.fromJson(out);
+  }
+
   // ── общий механизм ──
 
   /// bare=true — для auth-запросов (register/refresh): без ensureSession,

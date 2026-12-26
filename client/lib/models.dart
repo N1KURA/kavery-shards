@@ -137,6 +137,30 @@ class Batch {
       );
 }
 
+/// Кооп-цель сезона (GET /api/v1/season/goal, ТЗ 4.1 п.5).
+/// collected — сколько аттестаций город собрал всего (все принятые,
+/// кроме rejected); goal — цель сезона (SEASON_GOAL, по умолчанию 1000);
+/// me — сколько из них у этого игрока («всего аттестаций в батчах»
+/// в профиле — без пагинации /chain/batches). Контракт ответа сервера:
+/// {"goal", "collected", "me"}.
+class SeasonGoal {
+  final int goal;
+  final int collected;
+  final int me;
+
+  const SeasonGoal({
+    required this.goal,
+    required this.collected,
+    required this.me,
+  });
+
+  factory SeasonGoal.fromJson(Map<String, dynamic> j) => SeasonGoal(
+        goal: (j['goal'] as num?)?.toInt() ?? 1000,
+        collected: (j['collected'] as num?)?.toInt() ?? 0,
+        me: (j['me'] as num?)?.toInt() ?? 0,
+      );
+}
+
 /// События WebSocket (ТЗ 3.6).
 enum WsEventType { spawnNew, spawnExpired, spawnClaimed, balanceUpdate, batchIncluded, unknown }
 

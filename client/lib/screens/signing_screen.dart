@@ -142,11 +142,14 @@ class _SigningScreenState extends State<SigningScreen> {
             const SizedBox(height: 8),
             Text(_result, textAlign: TextAlign.center),
             const SizedBox(height: 32),
-            // ТЗ 4.3: отмена аттестации без штрафа.
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Отменить (без штрафа)'),
-            ),
+            // ТЗ 4.3: отмена аттестации без штрафа — только пока аттестация
+            // ещё НЕ принята. На экране «Готово. Аттестация принята» кнопки
+            // отмены нет (финальный список п.3): отменять уже нечего.
+            if (_stage != _Stage.done)
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Отменить (без штрафа)'),
+              ),
             if (_stage == _Stage.done || _stage == _Stage.failed)
               FilledButton(
                 onPressed: () => Navigator.of(context).pop(),
