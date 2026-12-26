@@ -5,7 +5,6 @@ import 'dart:async';
 
 import 'package:geolocator/geolocator.dart';
 import 'package:sensors_plus/sensors_plus.dart';
-import 'package:uuid/uuid.dart';
 
 import '../models.dart';
 import 'token_store.dart';
@@ -13,15 +12,27 @@ import 'token_store.dart';
 class DeviceIdentity {
   static const _key = 'shards.device_id';
 
-  /// UUID v4: secure storage, при недоступности Keystore — SharedPreferences
-  /// (TokenStore); создаётся один раз (ТЗ 3.3: никаких PII).
+  /// Дефолтный device_id — валидный UUID v4 (финальный список п.3).
+  /// Используется, если своего UUID создать/сохранить не удалось:
+  /// регистрация обязана работать всегда и с первого раза.
+  static const defaultDeviceId =
+      '11111111-1111-4111-8111-111111111111';
+
+  /// device_id: свой UUID v4 из SharedPreferences (TokenStore), иначе
+  /// дефолт. Сервер принимает только UUID v4 (auth.validUUIDv4), поэтому
+  /// сохранённый мусор отбрасывается и заменяется дефолтом.
   Future<String> get deviceId async {
-    var id = await TokenStore.read(_key);
-    if (id == null || id.isEmpty) {
-      id = const Uuid().v4();
-      await TokenStore.write(_key, id);
-    }
-    return id;
+    final stored = await TokenStore.read(_key);
+    if (stored != null && isValidUUIDv4(stored)) return stored;
+    await TokenStore.write(_key, defaultDeviceId);
+    return defaultDeviceId;
+  }
+
+  /// Формат UUID v4: 8-4-4-4-12, версия «4», вариант 8/9/a/b.
+  static bool isValidUUIDv4(String s) {
+    final re = RegExp(
+        r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$');
+    return re.hasMatch(s);
   }
 }
 

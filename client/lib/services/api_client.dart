@@ -1,12 +1,21 @@
 // API-клиент MVP-1 (ТЗ v1.1, раздел 6). Все вызовы /api/v1/*.
 //
-// Auth/401 (финальный список п.3):
-//   • ensureSession() — авторегистрация при старте ДО любых запросов;
-//   • токены хранятся в secure_storage, при недоступности Keystore —
-//     фоллбек в SharedPreferences (services/token_store.dart);
-//   • ровно 1 авто-повтор при 401: refresh → при неудаче перерегистрация
-//     device_id (сервер вернёт того же игрока) → повтор исходного запроса;
-//   • без токена ни один запрос не отправляется (радар ждёт сессию).
+// Auth/401 (финальный список п.3, п.4):
+//   • ensureSession() — регистрация device_id при старте ДО любых запросов
+//     (/me, /spawns/scan, /spawns/nearby, /attestations);
+//   • device_id и access_token хранятся в SharedPreferences (+ память),
+//     TokenStore; flutter_secure_storage убран — на Android из-за него
+//     терялся токен;
+//   • device_attestation: реальный токен устройства; если он пуст или сбор
+//     упал — константа «dddddddddddddddddddddddddddddddd» (сервер её
+//     принимает, длина ≥16);
+//   • register/refresh — «bare»-запросы: БЕЗ Authorization и без гейта
+//     по токену (токена ещё нет — раньше именно из-за этого register
+//     падал с «ApiException(401): нет сессии», не доходя до сервера);
+//   • все остальные запросы несут Authorization: Bearer <access_token>;
+//   • ровно 1 авто-повтор при 401 на любом запросе, кроме register:
+//     перерегистрация device_id → новый токен → повтор исходного запроса;
+//   • без токена ни один обычный запрос не отправляется (радар ждёт сессию).
 import 'dart:async';
 import 'dart:convert';
 
@@ -16,6 +25,16 @@ import '../models.dart';
 import 'device_attestation.dart';
 import 'sensor_trace.dart';
 import 'token_store.dart';
+
+/// Фоллбек-аттестация (финальный список п.3): принимается сервером MVP-1
+/// (BasicVerifier — только проверка длины), используется, если реальный
+/// attestation пуст или его получение упало.
+const fallbackDeviceAttestation =
+    'dddddddddddddddddddddddddddddddd';
+
+/// Таймаут одного HTTP-запроса: защита от «вечного» ожидания (экран профиля
+/// дополнительно ограничивает себя 5 с поверх этого).
+const defaultRequestTimeout = Duration(seconds: 15);
 
 class ApiException implements Exception {
   final int statusCode;
@@ -33,7 +52,7 @@ class ApiClientHolder {
 
 class ApiClient {
   final String baseUrl; // например https://shards.example.com
-  final http.Client _http = http.Client();
+  final http.Client _http;
 
   String? _access;
   String? _refresh;
@@ -44,9 +63,19 @@ class ApiClient {
   /// Ключ хранения адреса кошелька Kavery (общий для онбординга/профиля).
   static const kaveryAddressKey = 'shards.kavery_address';
 
-  ApiClient({required this.baseUrl});
+  ApiClient({required this.baseUrl, http.Client? httpClient})
+      : _http = httpClient ?? http.Client();
 
   String? get accessToken => _access;
+
+  /// Сохранённый адрес кошелька Kavery (TokenStore) или null, если ещё
+  /// не привязан. Только публичный адрес; приватный ключ не хранится.
+  Future<String?> get kaveryAddress => TokenStore.read(kaveryAddressKey);
+
+  /// Запомнить адрес кошелька локально (уходит на сервер при следующей
+  /// перерегистрации device_id).
+  Future<bool> saveKaveryAddress(String addr) =>
+      TokenStore.write(kaveryAddressKey, addr);
 
   /// Сессия готова: токен есть — можно слать запросы (гейт радара).
   bool get hasSession => _access != null;
@@ -57,7 +86,7 @@ class ApiClient {
   // ── Auth (ТЗ 3.3) ──
 
   /// Гарантия сессии ДО любых запросов: восстановить сохранённые токены
-  /// или авторегистрация device_id. Идемпотентно, без гонок (single-flight).
+  /// или зарегистрировать device_id. Идемпотентно, без гонок (single-flight).
   /// При ошибке флаг сбрасывается — можно повторить (сервер мог вернуться).
   Future<void> ensureSession() {
     return _ensureSession ??= _ensureSessionNow().catchError((Object e) {
@@ -80,11 +109,16 @@ class ApiClient {
     String deviceAttestation, {
     String? kaveryAddress,
   }) async {
+    // Фоллбек: пустая/упавшая аттестация не должна ломать регистрацию.
+    final att = deviceAttestation.isEmpty
+        ? fallbackDeviceAttestation
+        : deviceAttestation;
     final body = <String, dynamic>{
       'device_id': deviceId,
-      'device_attestation': deviceAttestation,
+      'device_attestation': att,
     };
     // Привязка кошелька Kavery при регистрации: только публичный адрес.
+    // Пустое значение — норма (можно привязать позже в профиле).
     if (kaveryAddress != null && isValidKaveryAddress(kaveryAddress)) {
       body['kavery_address'] = kaveryAddress;
     }
@@ -108,7 +142,7 @@ class ApiClient {
     if (_access != null) _refreshController.add(_access!);
   }
 
-  // ── Хранение сессии: secure_storage → SharedPreferences (fallback) ──
+  // ── Хранение сессии: SharedPreferences + память (TokenStore) ──
 
   static const _kAccess = 'shards.access';
   static const _kRefresh = 'shards.refresh';
@@ -141,7 +175,6 @@ class ApiClient {
 
   Future<String> _token() async {
     if (_access == null) throw ApiException(401, 'нет сессии');
-    if (DateTime.now().isAfter(_accessExp)) await refresh();
     return _access!;
   }
 
@@ -213,8 +246,8 @@ class ApiClient {
 
   // ── общий механизм ──
 
-  /// bare=true — для auth-запросов (register/refresh): без ensureSession
-  /// и без 401-повтора (иначе рекурсия).
+  /// bare=true — для auth-запросов (register/refresh): без ensureSession,
+  /// БЕЗ заголовка Authorization и без 401-повтора (иначе рекурсия).
   Future<Map<String, dynamic>> _call(
     String method,
     String path, {
@@ -223,38 +256,42 @@ class ApiClient {
     bool bare = false,
     bool retried = false,
   }) async {
-    // Регистрация/восстановление сессии — до ЛЮБОГО запроса.
+    // Регистрация/восстановление сессии — до ЛЮБОГО обычного запроса.
     if (!bare) await ensureSession();
-    // Без токена запрос не отправляется (радар не шлёт запросы без токена).
-    final token = await _token();
     final uri = Uri.parse('$baseUrl$path');
     final req = http.Request(method, uri)
-      ..headers['Authorization'] = 'Bearer $token'
       ..headers['Content-Type'] = 'application/json';
+    // bare: токена может не быть — запрос без Authorization (иначе register
+    // никогда не выполнился бы). Все обычные запросы — Bearer <token>.
+    if (!bare) {
+      final token = await _token();
+      req.headers['Authorization'] = 'Bearer $token';
+    }
     if (body != null) req.body = jsonEncode(body);
-    final resp = await _http.send(req);
-    final text = await resp.stream.bytesToString();
-    // Ровно 1 авто-повтор при 401: refresh → перерегистрация → исходный запрос.
-    if (resp.statusCode == 401 && !bare && !retried) {
-      try {
-        await refresh();
-      } catch (_) {
-        _access = null;
-        final id = await DeviceIdentity().deviceId;
-        final addr = await TokenStore.read(kaveryAddressKey);
-        await register(id, await getDeviceAttestation(), kaveryAddress: addr);
-      }
+    final resp = await _http
+        .send(req)
+        .then((r) => r.stream.bytesToString().then((t) => (r, t)))
+        .timeout(defaultRequestTimeout);
+    final (httpResponse, text) = resp;
+    final code = httpResponse.statusCode;
+    // Ровно 1 авто-повтор при 401 (кроме auth-запросов): перерегистрация
+    // device_id → новый токен → повтор исходного запроса.
+    if (code == 401 && !bare && !retried) {
+      _access = null;
+      final id = await DeviceIdentity().deviceId;
+      final addr = await TokenStore.read(kaveryAddressKey);
+      await register(id, await getDeviceAttestation(), kaveryAddress: addr);
       return _call(method, path,
           body: body, allowConflict: allowConflict, retried: true);
     }
-    if (resp.statusCode >= 200 && resp.statusCode < 300) {
+    if (code >= 200 && code < 300) {
       return text.isEmpty ? <String, dynamic>{} : jsonDecode(text) as Map<String, dynamic>;
     }
-    if (resp.statusCode == 409 && allowConflict) return <String, dynamic>{};
-    String msg = 'HTTP ${resp.statusCode}';
+    if (code == 409 && allowConflict) return <String, dynamic>{};
+    String msg = 'HTTP $code';
     try {
       msg = ((jsonDecode(text) as Map<String, dynamic>)['error'] as String?) ?? msg;
     } catch (_) {}
-    throw ApiException(resp.statusCode, msg);
+    throw ApiException(code, msg);
   }
 }

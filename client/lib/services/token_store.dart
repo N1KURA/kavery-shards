@@ -1,69 +1,73 @@
-// Хранилище сессии: secure_storage с фоллбеком в SharedPreferences.
+// Хранилище сессии: SharedPreferences + память (в порядке приоритета).
 //
-// Финальный список п.3: если Keystore телефона недоступен
-// (flutter_secure_storage падает на части устройств/эмуляторов),
-// токены и device_id сохраняются в SharedPreferences. Приоритет чтения:
-// secure_storage → SharedPreferences, поэтому миграция в обе стороны
-// безопасна. Приватный ключ Kavery в приложение НЕ вводится и не хранится —
-// здесь живут только токены сессии, device_id и публичный адрес кошелька.
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+// Финальный список п.2: flutter_secure_storage полностью убран с Android —
+// на части устройств Keystore недоступен, из-за чего токен терялся и сессия
+// падала. Теперь устройство хранения одно: SharedPreferences (плагин без
+// Keystore/NDK), поверх него — кэш в памяти процесса, поэтому значения
+// читаются даже если плагин недоступен (widget-тесты, desktop).
+//
+// Здесь живут только токены сессии, device_id и публичный адрес кошелька.
+// Приватный ключ Kavery в приложение НЕ вводится и не хранится.
 import 'package:shared_preferences/shared_preferences.dart';
 
 class TokenStore {
-  static const _secure = FlutterSecureStorage();
   static SharedPreferences? _prefs;
-  static bool? _secureOk; // null — ещё неизвестно
+  static bool _prefsFailed = false; // плагин недоступен — только память
+  static final Map<String, String> _memory = <String, String>{};
 
-  static Future<SharedPreferences> _pref() async {
-    return _prefs ??= await SharedPreferences.getInstance();
+  /// Тестам/новой сессии: очистить состояние между кейсами.
+  static void resetForTests() {
+    _prefs = null;
+    _prefsFailed = false;
+    _memory.clear();
   }
 
-  /// Прочитать значение: secure_storage → SharedPreferences (fallback).
-  static Future<String?> read(String key) async {
-    if (_secureOk != false) {
-      try {
-        final v = await _secure.read(key: key);
-        _secureOk = true;
-        if (v != null && v.isNotEmpty) return v;
-      } catch (_) {
-        _secureOk = false; // Keystore недоступен — дальше только prefs
-      }
-    }
+  static Future<SharedPreferences?> _pref() async {
+    if (_prefs != null) return _prefs;
+    if (_prefsFailed) return null;
     try {
-      return (await _pref()).getString(key);
+      _prefs = await SharedPreferences.getInstance();
+    } catch (_) {
+      // widget-тесты/среда без плагинов: работает слой памяти.
+      _prefsFailed = true;
+      return null;
+    }
+    return _prefs;
+  }
+
+  /// Прочитать значение: память → SharedPreferences.
+  static Future<String?> read(String key) async {
+    final cached = _memory[key];
+    if (cached != null) return cached;
+    try {
+      final p = await _pref();
+      final v = p?.getString(key);
+      if (v != null) _memory[key] = v;
+      return v;
     } catch (_) {
       return null;
     }
   }
 
-  /// Записать значение: secure_storage, при ошибке — SharedPreferences.
-  static Future<void> write(String key, String value) async {
-    if (_secureOk != false) {
-      try {
-        await _secure.write(key: key, value: value);
-        _secureOk = true;
-        return;
-      } catch (_) {
-        _secureOk = false;
-      }
-    }
+  /// Записать значение: память сразу, SharedPreferences — как получится.
+  /// Возвращает true, если значение сохранено и на диск.
+  static Future<bool> write(String key, String value) async {
+    _memory[key] = value;
     try {
-      await (await _pref()).setString(key, value);
-    } catch (_) {/* тестовое окружение без плагинов */}
+      final p = await _pref();
+      if (p == null) return false;
+      return await p.setString(key, value);
+    } catch (_) {
+      return false;
+    }
   }
 
-  /// Удалить значение из обоих хранилищ.
+  /// Удалить значение из памяти и SharedPreferences.
   static Future<void> delete(String key) async {
-    if (_secureOk != false) {
-      try {
-        await _secure.delete(key: key);
-        _secureOk = true;
-      } catch (_) {
-        _secureOk = false;
-      }
-    }
+    _memory.remove(key);
     try {
-      await (await _pref()).remove(key);
+      final p = await _pref();
+      await p?.remove(key);
     } catch (_) {}
   }
 }

@@ -1,13 +1,17 @@
 // Адрес сервера Shards (ТЗ 6, раздел «API»): где телефон ищет бэкенд.
 //
 // Приоритет источника:
-//   1. flutter_secure_storage  — адрес, введённый в онбординге/настройках;
+//   1. SharedPreferences      — адрес, введённый в настройках (TokenStore);
 //   2. --dart-define=SHARDS_URL — адрес, вшитый при сборке APK (fallback);
 //   3. дефолт пилота           — http://92.242.61.243:8080.
 //
+// flutter_secure_storage убран (финальный список п.2): хранение через
+// TokenStore = SharedPreferences + память. Онбординг запуск НЕ блокирует:
+// если адрес не вводили, используется дефолт пилота.
+//
 // WS-адрес отдельно НЕ вводится: вычисляется из HTTP-адреса
 // (http→ws, https→wss, суффикс /ws добавляется автоматически).
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'token_store.dart';
 
 class ServerConfig {
   static const storageKey = 'shards.server_url';
@@ -56,13 +60,13 @@ class ServerConfig {
     return '${u.replaceFirst(RegExp('^http'), 'ws')}/ws';
   }
 
-  /// Загрузить действующий адрес: secure storage → dart-define → дефолт.
+  /// Загрузить действующий адрес: SharedPreferences → dart-define → дефолт.
   static Future<ServerConfig> load() async {
     String? saved;
     try {
-      saved = await const FlutterSecureStorage().read(key: storageKey);
+      saved = await TokenStore.read(storageKey);
     } catch (_) {
-      // Keystore недоступен (widget-тесты/десктоп) — берём следующий источник.
+      // среда без плагинов (widget-тесты) — берём следующий источник.
     }
     final savedUrl = normalizeHttp(saved ?? '');
     if (savedUrl != null) {
@@ -76,16 +80,11 @@ class ServerConfig {
     return ServerConfig(defaultUrl, deriveWs(defaultUrl), 'по умолчанию');
   }
 
-  /// Сохранить введённый адрес (онбординг/настройки). Применится при
-  /// следующем пересоздании сессии (RestartWidget в main.dart).
-  Future<void> save(String url) async {
-    const storage = FlutterSecureStorage();
-    await storage.write(key: storageKey, value: url.trim());
-  }
+  /// Сохранить введённый адрес (настройки). Применится при следующем
+  /// пересоздании сессии (RestartWidget в main.dart).
+  Future<void> save(String url) =>
+      TokenStore.write(storageKey, url.trim());
 
   /// Сброс к dart-define/дефолту (удалить сохранённый адрес).
-  Future<void> reset() async {
-    const storage = FlutterSecureStorage();
-    await storage.delete(key: storageKey);
-  }
+  Future<void> reset() => TokenStore.delete(storageKey);
 }
