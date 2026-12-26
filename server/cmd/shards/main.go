@@ -127,6 +127,7 @@ func main() {
                 Store:   st,
                 Cache:   cc,
                 Batches: func(limit int) (any, error) { return st.Batches(limit) },
+                SeasonGoal: cfg.seasonGoal,
                 Metrics: metrics,
                 Tracker: api.NewIPTracker(),
         }
@@ -177,6 +178,7 @@ type config struct {
         batchMax      int
         rewardNit     int64
         partnerMult   float64
+        seasonGoal    int
         overpassURLs  []string
         overpassTTL   time.Duration
 }
@@ -193,6 +195,7 @@ func loadConfig() config {
                 serverKeyHex:  env("SERVER_KEY_HEX", ""),
                 rewardNit:     int64(atoiDefault(env("REWARD_NIT", "1000000"), 1000000)),
                 partnerMult:   atofDefault(env("PARTNER_MULT", "3.0"), 3.0),
+                seasonGoal:    atoiDefault(env("SEASON_GOAL", "1000"), 1000),
                 batchInterval: time.Minute,
                 batchMax:      atoiDefault(env("BATCH_MAX", "200"), 200),
                 overpassTTL:   DefaultDuration(env("OVERPASS_TTL", "168h"), osmfetch.DefaultTTL),
