@@ -39,8 +39,9 @@ const (
         // свежей выгрузки (bbox 1000 м с запасом перекрывает кольцо 500 м и
         // привязку к footway).
         CoverageM = 700.0
-        // PerRequestTimeout — тайм-аут одного запроса к Overpass.
-        PerRequestTimeout = 12 * time.Second
+        // PerRequestTimeout — тайм-аут одного запроса к Overpass (полный QL из
+        // 16 стейтментов отвечает за 10–16 с — 12 с обрывали рабочие ответы).
+        PerRequestTimeout = 25 * time.Second
         // FootOnLineM — точка «на пешей инфраструктуре», если до пешей линии OSM
         // не дальше этого (тротуары/дорожки — тоже пешеходные зоны, ТЗ 1.2).
         FootOnLineM = 15.0
@@ -48,10 +49,12 @@ const (
         DefaultTTL = 7 * 24 * time.Hour
 )
 
-// DefaultEndpoints — зеркала Overpass (порядок = приоритет).
+// DefaultEndpoints — зеркала Overpass (порядок = приоритет). mail.ru первым:
+// по ТЗ основной рабочий зеркал (HTTP 200), overpass-api.de периодически
+// недоступен (406/отказ TCP), kumi нестабилен (504 при перегрузе).
 var DefaultEndpoints = []string{
-        "https://overpass-api.de/api/interpreter",
         "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+        "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
 }
 
@@ -88,7 +91,7 @@ func New(endpoints []string, st *pg.Store, ttl time.Duration) *Fetcher {
 // Prepare — убедиться, что вокруг точки игрока есть свежие OSM-данные.
 // Ошибка = «данных для точки нет» → спавн запрещён (fail-closed).
 func (f *Fetcher) Prepare(p model.GeoPoint) error {
-        ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+        ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
         defer cancel()
 
         covered, err := f.covered(ctx, p)
@@ -169,12 +172,15 @@ func (f *Fetcher) fetch(ctx context.Context, p model.GeoPoint, radiusM float64) 
                 }
                 n, err := f.store(ctx, reply, p, radiusM)
                 if err != nil {
+                        log.Printf("[osmfetch] заливка в PostGIS не удалась: %v", err)
                         return fmt.Errorf("osmfetch: заливка в PostGIS: %w", err)
                 }
                 log.Printf("[osmfetch] OSM-данные обновлены: zones=%d footways=%d exclusions=%d",
                         n.zones, n.footways, n.exclusions)
                 return nil
         }
+        log.Printf("[osmfetch] выгрузка не удалась: все %d зеркала Overpass недоступны: %v",
+                len(f.endpoints), lastErr)
         return fmt.Errorf("osmfetch: Overpass недоступен (%d эндпоинта): %v", len(f.endpoints), lastErr)
 }
 
@@ -200,7 +206,10 @@ func (f *Fetcher) query(ctx context.Context, endpoint string, b bboxRect) (*over
                 return nil, err
         }
         if resp.StatusCode != http.StatusOK {
-                return nil, fmt.Errorf("%s: HTTP %d: %.120s", hostOf(endpoint), resp.StatusCode, string(body))
+                // Тело не логируем: страницы ошибок Overpass могут эхом содержать
+                // запрос с bbox (координаты в журнале запрещены). Диагностика QL —
+                // локальным qlprobe-прогоном.
+                return nil, fmt.Errorf("%s: HTTP %d", hostOf(endpoint), resp.StatusCode)
         }
         var out overpassReply
         if err := json.Unmarshal(body, &out); err != nil {
@@ -259,7 +268,9 @@ func buildQuery(b bboxRect) string {
         q.WriteString(`relation["natural"="water"]` + box)
         q.WriteString(`relation["place"="square"]` + box)
         q.WriteString(`relation["landuse"~"^(construction|industrial|quarry|military)$"]` + box)
-        q.WriteString(")")
+        // ВАЖНО: union закрывается «);» — без семиколона парсер Overpass даёт
+        // HTTP 400 на «)out» (проверено live на зеркалах de/mail.ru/kumi).
+        q.WriteString(");")
         q.WriteString("out geom;")
         return q.String()
 }
