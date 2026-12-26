@@ -20,15 +20,24 @@ type memRow struct {
         until time.Time
 }
 
+// HeatmapTTL — срок активности игрока в heatmap (ТЗ 3.1: TTL 15 мин).
+const HeatmapTTL = 15 * time.Minute
+
 // Mem — потокобезопасный кэш в памяти.
 type Mem struct {
         mu    sync.Mutex
         rows  map[string]*memRow
-        users map[string]*model.GeoPoint
+        users map[string]*userRow
+}
+
+// userRow — запись heatmap с моментом, до которого игрок «активен».
+type userRow struct {
+        point model.GeoPoint
+        until time.Time
 }
 
 func NewMem() *Mem {
-        return &Mem{rows: map[string]*memRow{}, users: map[string]*model.GeoPoint{}}
+        return &Mem{rows: map[string]*memRow{}, users: map[string]*userRow{}}
 }
 
 func (m *Mem) Close() error { return nil }
@@ -57,7 +66,7 @@ func (m *Mem) HeatmapTouch(userID string, p model.GeoPoint) error {
         m.mu.Lock()
         defer m.mu.Unlock()
         cp := quantize(p)
-        m.users[userID] = &cp
+        m.users[userID] = &userRow{point: cp, until: time.Now().Add(HeatmapTTL)}
         return nil
 }
 
@@ -74,11 +83,18 @@ func (m *Mem) RateIncr(key string, window time.Duration) (int64, error) {
         return r.val, nil
 }
 
-// ActivePlayers — число игроков в heatmap (для мониторинга).
+// ActivePlayers — число активных игроков в heatmap (для мониторинга):
+// записи старше TTL 15 мин считаются недействительными.
 func (m *Mem) ActivePlayers() int {
         m.mu.Lock()
         defer m.mu.Unlock()
-        return len(m.users)
+        n := 0
+        for _, r := range m.users {
+                if time.Now().Before(r.until) {
+                        n++
+                }
+        }
+        return n
 }
 
 // ── Redis (prod, Redis 7+) ──
@@ -107,9 +123,25 @@ func (r *Redis) RememberNullifier(hash string) (bool, error) {
 }
 
 func (r *Redis) HeatmapTouch(userID string, p model.GeoPoint) error {
-        // ТЗ 5: heatmap:active_users, TTL 15 мин (ТЗ 3.1).
-        // Хранится только квантованная ячейка ~1 км — не сырые координаты.
-        return r.rdb.HSet(r.ctx, "heatmap:active_users", userID, formatPoint(quantize(p))).Err()
+        // ТЗ 3.1/5: heatmap активных игроков, TTL 15 мин — на КАЖДОГО игрока.
+        // Позиция — только квантованная ячейка ~1 км, не сырые координаты.
+        // Индекс heatmap:active_users (ZSET, score = время касания) — для подсчёта
+        // активных; чистится от протухших записей при чтении.
+        now := time.Now()
+        pipe := r.rdb.Pipeline()
+        pipe.Set(r.ctx, "heatmap:pos:"+userID, formatPoint(quantize(p)), HeatmapTTL)
+        pipe.ZAdd(r.ctx, "heatmap:active_users", redis.Z{Score: float64(now.Unix()), Member: userID})
+        _, err := pipe.Exec(r.ctx)
+        return err
+}
+
+// ActivePlayers — число игроков, активных за последние 15 мин.
+func (r *Redis) ActivePlayers() (int64, error) {
+        cutoff := strconv.FormatFloat(float64(time.Now().Add(-HeatmapTTL).Unix()), 'f', 0, 64)
+        if err := r.rdb.ZRemRangeByScore(r.ctx, "heatmap:active_users", "-inf", "("+cutoff).Err(); err != nil {
+                return 0, err
+        }
+        return r.rdb.ZCount(r.ctx, "heatmap:active_users", "("+cutoff, "+inf").Result()
 }
 
 func (r *Redis) RateIncr(key string, window time.Duration) (int64, error) {

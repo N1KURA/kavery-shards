@@ -142,6 +142,14 @@ func (c *BasicChecker) FootwayNear(p model.GeoPoint, maxWalkM float64) (model.Ge
         return p, true
 }
 
+// Preparer — источник OSM-данных, который умеет подтягивать выгрузку вокруг
+// точки игрока (pg-режим: osmfetch — Overpass по bbox вокруг игрока, кэш в
+// PostGIS). Ошибка Prepare = «данных OSM для точки нет» → спавн запрещён
+// (fail-closed, ТЗ 13). Memory-режим (BasicChecker) не реализует его.
+type Preparer interface {
+        Prepare(player model.GeoPoint) error
+}
+
 // Errors — доменные причины отказа спавна.
 var (
         ErrTooManyActive = errors.New("у игрока уже максимум активных осколков")
@@ -168,6 +176,15 @@ func (s *Service) Create(userID string, player model.GeoPoint, now time.Time) (*
         }
         if n >= MaxPerDistrictH {
                 return nil, ErrDistrictLimit
+        }
+
+        // Динамический OSM-источник: подтянуть выгрузку вокруг GPS игрока
+        // (Overpass → PostGIS, кэш). Ошибка = данных для точки нет — спавна нет
+        // (fail-closed, ТЗ 13), игроку возвращается ErrNoCandidates.
+        if prep, ok := s.osm.(Preparer); ok {
+                if err := prep.Prepare(player); err != nil {
+                        return nil, ErrNoCandidates
+                }
         }
 
         candidates, err := s.candidates(player, userID, now)
