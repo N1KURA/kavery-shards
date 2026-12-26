@@ -4,6 +4,7 @@ package api
 
 import (
         "encoding/json"
+        "log"
         "net/http"
         "strings"
         "sync"
@@ -94,7 +95,7 @@ func itoa(v int) string {
         return string(b[i:])
 }
 
-// Handler — роутер Go 1.22 (методы и пути в паттернах).
+// Handler — роутер Go 1.22 (методы и пути в паттернах) + журнал запросов.
 func (d *Deps) Handler() http.Handler {
         mux := http.NewServeMux()
 
@@ -125,7 +126,52 @@ func (d *Deps) Handler() http.Handler {
                 _, _ = w.Write([]byte(d.Metrics.Snapshot()))
         })
 
-        return mux
+        return requestLogger(mux)
+}
+
+// ── журнал HTTP-запросов (финальный список п.7) ──
+
+// requestLogger — простое логирование в stdout (journalctl -u shards):
+// метод, путь, статус, длительность, IP. Приватность:
+//   • путь пишется БЕЗ query — там lat/lng, сырые координаты не логируются;
+//   • тела запросов (device_id, аттестация, точки) не читаются и не пишутся;
+//   • /health, /metrics и /ws не логируются (шум и hijack-соединения).
+func requestLogger(next http.Handler) http.Handler {
+        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                switch r.URL.Path {
+                case "/health", "/metrics", "/ws":
+                        next.ServeHTTP(w, r)
+                        return
+                }
+                start := time.Now()
+                rec := &statusRecorder{ResponseWriter: w}
+                next.ServeHTTP(rec, r)
+                status := rec.status
+                if status == 0 {
+                        status = http.StatusOK
+                }
+                log.Printf("[http] %s %s %d %s ip=%s",
+                        r.Method, r.URL.Path, status,
+                        time.Since(start).Round(time.Millisecond), clientIP(r))
+        })
+}
+
+// statusRecorder — запоминает код ответа для журнала.
+type statusRecorder struct {
+        http.ResponseWriter
+        status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+        r.status = code
+        r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+        if r.status == 0 {
+                r.status = http.StatusOK
+        }
+        return r.ResponseWriter.Write(b)
 }
 
 // ── middleware ──

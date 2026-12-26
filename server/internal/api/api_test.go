@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -243,4 +244,43 @@ func TestE2EPlayerJourney(t *testing.T) {
 	// WS: JWT в handshake (ТЗ 3.6).
 	wsURL := "ws" + strings.TrimPrefix(base, "http") + "/ws?token=" + tok
 	_ = wsURL // подключение проверяется в ws-тесте пакета ws
+}
+
+// Финальный список п.7: журнал запросов содержит метод/путь/статус,
+// но НЕ содержит координат (query срезается) и не пишется для /health.
+func TestRequestLoggerPrivacy(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	h := requestLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+
+	// Координаты в query не должны попасть в журнал.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/spawns/nearby?lat=55.123456&lng=37.654321&radius=500", nil)
+	req.RemoteAddr = "203.0.113.7:55555"
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	out := buf.String()
+	if strings.Contains(out, "55.123456") || strings.Contains(out, "37.654321") ||
+		strings.Contains(out, "lat=") || strings.Contains(out, "lng=") {
+		t.Fatalf("координаты в журнале: %q", out)
+	}
+	if !strings.Contains(out, "[http] GET /api/v1/spawns/nearby 200") {
+		t.Fatalf("нет записи о запросе: %q", out)
+	}
+	if strings.Contains(out, "203.0.113.7:55555") && strings.Contains(out, ":55555") {
+		t.Fatalf("порт клиента не должен попадать в журнал: %q", out)
+	}
+
+	// /health не логируется вообще.
+	buf.Reset()
+	req2 := httptest.NewRequest(http.MethodGet, "/health", nil)
+	h.ServeHTTP(httptest.NewRecorder(), req2)
+	if buf.String() != "" {
+		t.Fatalf("/health не должен логироваться: %q", buf.String())
+	}
 }
