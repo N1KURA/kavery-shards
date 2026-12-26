@@ -122,10 +122,10 @@ func (s *Store) Migrate() error {
                         active_to TIMESTAMPTZ NOT NULL DEFAULT 'infinity')`,
                 `CREATE TABLE IF NOT EXISTS rate_limits (
                         user_id UUID NOT NULL,
-                        window TEXT NOT NULL,
+                        "window" TEXT NOT NULL,
                         count INT NOT NULL DEFAULT 0,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        PRIMARY KEY (user_id, window))`,
+                        PRIMARY KEY (user_id, "window"))`,
                 // OSM-слой (ТЗ 5): пустые таблицы — валидное состояние (ТЗ 13:
                 // нет данных для точки — нет спавна). Заполнение — динамический
                 // osmfetch (Overpass по bbox вокруг игрока) либо osm_import.sh.
@@ -173,10 +173,14 @@ func firstWords(q string) string {
 // ── Users ──
 
 func (s *Store) CreateUser(u *model.User) error {
+        flags := u.Flags
+        if flags == nil {
+                flags = []string{} // защита от NULL: колонка NOT NULL DEFAULT '{}'
+        }
         _, err := s.pool.Exec(s.ctx,
                 `INSERT INTO users (id, device_id, balance, reputation, flags, shadow_ban, created_at, radar_radius_m, kavery_address)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-                u.ID, u.DeviceID, u.Balance, u.Reputation, u.Flags, u.ShadowBan, u.CreatedAt, u.Settings.RadarRadiusM, u.KaveryAddress)
+                u.ID, u.DeviceID, u.Balance, u.Reputation, flags, u.ShadowBan, u.CreatedAt, u.Settings.RadarRadiusM, u.KaveryAddress)
         return mapErr(err)
 }
 
@@ -193,9 +197,13 @@ func (s *Store) UserByDevice(deviceID string) (*model.User, error) {
 }
 
 func (s *Store) UpdateUser(u *model.User) error {
+        flags := u.Flags
+        if flags == nil {
+                flags = []string{} // защита от NULL (колонка NOT NULL)
+        }
         ct, err := s.pool.Exec(s.ctx,
                 `UPDATE users SET balance=$2, reputation=$3, flags=$4, shadow_ban=$5, radar_radius_m=$6, kavery_address=$7 WHERE id=$1`,
-                u.ID, u.Balance, u.Reputation, u.Flags, u.ShadowBan, u.Settings.RadarRadiusM, u.KaveryAddress)
+                u.ID, u.Balance, u.Reputation, flags, u.ShadowBan, u.Settings.RadarRadiusM, u.KaveryAddress)
         if err != nil {
                 return err
         }
