@@ -1,5 +1,18 @@
-// Радар MVP-1 (ТЗ 4.1): круг, точки-осколки, стрелка компаса, дистанция,
-// «тепло/холодно», TTL, кнопка «Подписать» (<30 м). Без карты (ТЗ 4.3).
+// Радар MVP-1 (ТЗ 4.1 + ТЗ «Радар — один режим»): круг, точки-осколки,
+// стрелка компаса, дистанция, «тепло/холодно», TTL, кнопка «Подписать» (<30 м).
+// Без карты (ТЗ 4.3).
+//
+// РЕЖИМ ОДИН (без смешивания — иначе двойной поворот):
+//   head-up  — компас достоверен: верх экрана = куда смотрит телефон;
+//              белая стрелка «вперёд» ВСЕГДА вверх; точка осколка
+//              = bearing − heading; линия на цель коллинеарна точке;
+//   north-up — компас недоступен/неточен (fallback, ТЗ): север сверху,
+//              точка неподвижна по bearing, белая линия = курс телефона;
+//              без компаса линия курса не рисуется — только точка.
+// Bearing — геодезический от текущих GPS до осколка, 0..360
+// (RadarGeometry.bearingDeg). Размеры/углы считаются от актуальных
+// MediaQuery/ориентации (LayoutBuilder + Surface rotation через
+// WidgetsBindingObserver и MethodChannel kavery/display).
 //
 // Финальный список п.1, п.5: радар открывается сразу (онбординг не
 // блокирует); запросы НЕ отправляются, пока не получена сессия (register);
@@ -14,6 +27,7 @@ import 'package:provider/provider.dart';
 import '../main.dart';
 import '../services/api_client.dart';
 import '../services/compass_service.dart';
+import '../services/radar_geometry.dart';
 import '../models.dart';
 import 'onboarding_screen.dart';
 import 'profile_screen.dart';
@@ -28,10 +42,13 @@ class RadarScreen extends StatefulWidget {
   State<RadarScreen> createState() => _RadarScreenState();
 }
 
-class _RadarScreenState extends State<RadarScreen> {
+class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
   Position? _me;
   Spawn? _spawn; // активный осколок от /spawns/scan + /nearby
-  double? _heading;
+  double? _distance;
+  double? _bearing; // геодезический азимут на осколок, 0..360
+  CompassReading? _compass;
+  int _rotation = 0; // Surface rotation 0..3 (portrait/landscape)
   Timer? _tick;
   StreamSubscription<Position>? _geo;
   SessionPhase _phase = SessionPhase.waiting;
@@ -40,17 +57,42 @@ class _RadarScreenState extends State<RadarScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     CompassService.instance.start();
+    _updateRotation();
     _startGeo();
     _connectSession();
     // Тик TTL запускается только при появлении осколка (_ensureTick) —
     // без осколка таймер не нужен (и не висит в тестах).
   }
 
+  @override
+  void didChangeMetrics() {
+    // Поворот экрана (portrait/landscape): пересчитать «вперёд экрана».
+    _updateRotation();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    CompassService.instance.stop();
+    _geo?.cancel();
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _updateRotation() async {
+    final r = await CompassService.instance.displayRotation();
+    if (mounted && r != _rotation) {
+      setState(() => _rotation = r);
+    }
+  }
+
   /// Периодический тик для обратного отсчёта TTL активного осколка.
   void _ensureTick() {
     if (_spawn != null && _tick == null) {
-      _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+      _tick =
+          Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
     } else if (_spawn == null && _tick != null) {
       _tick?.cancel();
       _tick = null;
@@ -61,11 +103,12 @@ class _RadarScreenState extends State<RadarScreen> {
   void _startGeo() {
     _geo?.cancel();
     _geo = Geolocator.getPositionStream(
-      locationSettings:
-          const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 5),
+      locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high, distanceFilter: 5),
     ).listen(
       (p) {
         _me = p;
+        _recalcTarget();
         _refresh();
         setState(() {});
       },
@@ -120,21 +163,26 @@ class _RadarScreenState extends State<RadarScreen> {
     try {
       // 1) поблизости (радар радиусом из настроек);
       final list = await session.api.nearby(
-          at: GeoPoint(lat: me.latitude, lng: me.longitude),
-          radius: 500);
+          at: GeoPoint(lat: me.latitude, lng: me.longitude), radius: 500);
       // 2) если пусто — триггер спавна (ТЗ 1.1: игрок в сети → рядом спавнится осколок).
       Spawn? spawn;
       for (final s in list) {
-        final d = Geolocator.distanceBetween(me.latitude, me.longitude, s.point.lat, s.point.lng);
-        if (d <= 500) { spawn = s; break; }
+        final d = Geolocator.distanceBetween(
+            me.latitude, me.longitude, s.point.lat, s.point.lng);
+        if (d <= 500) {
+          spawn = s;
+          break;
+        }
       }
-      spawn ??= await session.api.scan(at: GeoPoint(lat: me.latitude, lng: me.longitude));
+      spawn ??= await session.api
+          .scan(at: GeoPoint(lat: me.latitude, lng: me.longitude));
       if (!mounted) return;
       setState(() {
         _spawn = spawn;
         _error = '';
         _phase = SessionPhase.ok;
       });
+      _recalcTarget();
       _ensureTick();
     } catch (e) {
       // Ошибка запроса (в т.ч. 401 после авто-повтора): показываем статус
@@ -149,17 +197,24 @@ class _RadarScreenState extends State<RadarScreen> {
     }
   }
 
+  /// Пересчёт дистанции и геодезического bearing до осколка (0..360).
+  void _recalcTarget() {
+    final me = _me;
+    final sp = _spawn;
+    if (me == null || sp == null) {
+      _distance = null;
+      _bearing = null;
+      return;
+    }
+    _distance = Geolocator.distanceBetween(
+        me.latitude, me.longitude, sp.point.lat, sp.point.lng);
+    _bearing = RadarGeometry.bearingDeg(
+        me.latitude, me.longitude, sp.point.lat, sp.point.lng);
+  }
+
   /// Кнопка «Повторить»: пересоздать сессию (register) и обновить радар.
   Future<void> _retry() async {
     await _connectSession();
-  }
-
-  @override
-  void dispose() {
-    CompassService.instance.stop();
-    _geo?.cancel();
-    _tick?.cancel();
-    super.dispose();
   }
 
   String get _statusText {
@@ -175,14 +230,9 @@ class _RadarScreenState extends State<RadarScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final me = _me;
     final sp = _spawn;
-    double? distance;
-    double? bearing;
-    if (me != null && sp != null) {
-      distance = Geolocator.distanceBetween(me.latitude, me.longitude, sp.point.lat, sp.point.lng);
-      bearing = _bearing(me.latitude, me.longitude, sp.point.lat, sp.point.lng);
-    }
+    final distance = _distance;
+    final bearing = _bearing;
     final canSign = distance != null && distance <= 30; // ТЗ 4.1: <30 м
     final warm = distance != null && distance <= 100;
     final status = _statusText;
@@ -200,8 +250,8 @@ class _RadarScreenState extends State<RadarScreen> {
           ),
           IconButton(
             icon: const Icon(Icons.person),
-            onPressed: () => Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const ProfileScreen())),
+            onPressed: () => Navigator.of(context)
+                .push(MaterialPageRoute(builder: (_) => const ProfileScreen())),
           ),
         ],
       ),
@@ -209,31 +259,43 @@ class _RadarScreenState extends State<RadarScreen> {
         children: [
           Expanded(
             child: Center(
-              child: StreamBuilder<double>(
-                stream: CompassService.instance.azimuthStream,
-                initialData: _heading ?? 0,
-                builder: (context, snap) {
-                  // Компас без NDK: азимут из магнитометра+акселерометра
-                  // (compass_service.dart, формула getOrientation из AOSP).
-                  _heading = snap.data ?? _heading ?? 0;
-                  return CustomPaint(
-                    size: const Size(300, 300),
-                    painter: _RadarPainter(
-                      heading: _heading ?? 0,
-                      bearing: bearing,
-                      distance: distance,
-                    ),
-                    child: const SizedBox(width: 300, height: 300),
-                  );
-                },
-              ),
+              // Размер радара — от актуального пространства экрана
+              // (portrait/landscape, ТЗ «учёт поворота экрана»).
+              child: LayoutBuilder(builder: (context, box) {
+                final d = ((math.min(box.maxWidth, box.maxHeight) - 24)
+                        .clamp(220.0, 380.0))
+                    .toDouble();
+                return StreamBuilder<CompassReading?>(
+                  stream: CompassService.instance.azimuthStream,
+                  initialData: _compass,
+                  builder: (context, snap) {
+                    _compass = snap.data;
+                    final mode = RadarGeometry.modeFor(_compass);
+                    // «Вперёд» экрана: только при достоверном компасе.
+                    final heading = (_compass != null && _compass!.ok)
+                        ? RadarGeometry.forwardDeg(_compass!, _rotation)
+                        : null;
+                    return CustomPaint(
+                      size: Size(d, d),
+                      painter: _RadarPainter(
+                        mode: mode,
+                        heading: heading,
+                        bearing: bearing,
+                        distance: distance,
+                      ),
+                      child: SizedBox(width: d, height: d),
+                    );
+                  },
+                );
+              }),
             ),
           ),
           if (sp != null) ...[
             Text(distance == null
                 ? 'Определяем позицию…'
                 : '${distance.toStringAsFixed(0)} м · ${warm ? "тепло" : "холодно"}'),
-            Text('TTL: ${sp.ttlSeconds} с · награда: ${(sp.reward / 1e6).toStringAsFixed(1)} монет'),
+            Text(
+                'TTL: ${sp.ttlSeconds} с · награда: ${(sp.reward / 1e6).toStringAsFixed(1)} монет'),
             // Предупреждение при приближении к дороге (ТЗ 4.3) — упрощённый
             // MVP-модификатор: дистанция до спавна <20 м и спавн у дороги.
             if (distance != null && distance < 20)
@@ -241,6 +303,16 @@ class _RadarScreenState extends State<RadarScreen> {
                   style: TextStyle(color: Colors.amberAccent)),
           ] else
             const Text('Осколков рядом нет — сканируем зону…'),
+          // Fallback north-up: предупреждение (ТЗ), без хаотичного вращения.
+          if (_compass == null || !_compass!.ok)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                _compassProblemText,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
+              ),
+            ),
           if (status.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -266,7 +338,8 @@ class _RadarScreenState extends State<RadarScreen> {
               child: FilledButton.icon(
                 onPressed: (canSign && sp != null)
                     ? () => Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => SigningScreen(spawn: sp, myPosition: _me)))
+                        builder: (_) =>
+                            SigningScreen(spawn: sp, myPosition: _me)))
                     : null,
                 icon: const Icon(Icons.approval),
                 label: Text(canSign ? 'Подписать' : 'Подойти ближе (<30 м)'),
@@ -278,24 +351,36 @@ class _RadarScreenState extends State<RadarScreen> {
     );
   }
 
-  double _bearing(double la1, double lo1, double la2, double lo2) {
-    // Азимут 0–359 (совместимо с server/internal/geo.BearingDeg).
-    final dLon = _rad(lo2 - lo1);
-    final y = math.sin(dLon) * math.cos(_rad(la2));
-    final x = math.cos(_rad(la1)) * math.sin(_rad(la2)) -
-        math.sin(_rad(la1)) * math.cos(_rad(la2)) * math.cos(dLon);
-    return (math.atan2(y, x) * 180 / math.pi + 360) % 360;
+  String get _compassProblemText {
+    final r = _compass;
+    if (r == null) {
+      return 'Компас: данных нет — режим north-up (север сверху)';
+    }
+    final cause = (r.problem != null && r.problem!.isNotEmpty)
+        ? r.problem!
+        : 'компас неточен';
+    return 'Компас недоступен ($cause) — режим north-up (север сверху)';
   }
-
-  static double _rad(double d) => d * math.pi / 180;
 }
 
 class _RadarPainter extends CustomPainter {
-  final double heading; // куда смотрит игрок (компас)
-  final double? bearing; // на осколок
+  final RadarMode mode; // один режим: headUp ИЛИ northUp
+  final double? heading; // «вперёд» экрана (достоверный компас), null — нет
+  final double? bearing; // геодезический азимут на осколок
   final double? distance;
 
-  _RadarPainter({required this.heading, this.bearing, this.distance});
+  _RadarPainter({
+    required this.mode,
+    required this.heading,
+    required this.bearing,
+    required this.distance,
+  });
+
+  // Экранное направление угла: 0° = вверх экрана, по часовой стрелке.
+  static Offset _dir(double screenAngleDeg) {
+    final rad = screenAngleDeg * math.pi / 180;
+    return Offset(math.sin(rad), -math.cos(rad));
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -308,28 +393,55 @@ class _RadarPainter extends CustomPainter {
       ..color = Colors.white24;
     canvas.drawCircle(c, r, ring);
     canvas.drawCircle(c, r * 0.5, ring);
+    // Игрок в центре.
+    canvas.drawCircle(c, 5, Paint()..color = Colors.white70);
 
-    // Стрелка игрока (курс).
-    final hRot = -heading * math.pi / 180;
-    final dir = Offset(math.sin(hRot), -math.cos(hRot));
     final headPaint = Paint()
       ..color = Colors.white
       ..strokeWidth = 3
       ..strokeCap = StrokeCap.round;
-    canvas.drawLine(c + dir * 6, c + dir * (r - 14), headPaint);
 
-    // Точка осколка: направление по азимуту, радиус — нормированная дистанция.
+    if (mode == RadarMode.headUp) {
+      // head-up: белая стрелка «вперёд» ВСЕГДА вверх (экран = взгляд).
+      final up = _dir(0);
+      final tip = c + up * (r - 14);
+      canvas.drawLine(c + up * 6, tip, headPaint);
+      // Наконечник стрелки.
+      final perp = Offset(-up.dy, up.dx);
+      canvas.drawLine(tip, tip - up * 12 + perp * 7, headPaint);
+      canvas.drawLine(tip, tip - up * 12 - perp * 7, headPaint);
+    } else if (heading != null) {
+      // north-up: белая линия = курс телефона (heading от севера).
+      final dir = _dir(RadarGeometry.norm360(heading!));
+      canvas.drawLine(c, c + dir * (r - 14), headPaint);
+    }
+
+    // Точка осколка: экранный угол ТОЛЬКО по режиму (без двойного поворота).
+    // Линия на цель коллинеарна точке — тот же bearing (ТЗ).
     if (bearing != null && distance != null) {
-      final rel = ((bearing! - heading) % 360 + 360) % 360;
-      final rot = rel * math.pi / 180;
-      final dirB = Offset(math.sin(rot), -math.cos(rot));
-      final norm = (distance! / 500).clamp(0.05, 1.0); // радиус радара 500 м
+      final angle = RadarGeometry.pointScreenAngleDeg(
+        mode: mode,
+        heading: heading,
+        bearing: bearing!,
+      );
+      final dirB = _dir(angle);
+      final norm = ((distance! / 500).clamp(0.05, 1.0))
+          .toDouble(); // радиус радара 500 м
       final pos = c + dirB * (r * norm);
+      canvas.drawLine(
+          c,
+          pos,
+          Paint()
+            ..color = Colors.cyanAccent.withOpacity(0.55)
+            ..strokeWidth = 2);
       canvas.drawCircle(pos, 8, Paint()..color = Colors.cyanAccent);
     }
   }
 
   @override
   bool shouldRepaint(covariant _RadarPainter old) =>
-      old.heading != heading || old.bearing != bearing || old.distance != distance;
+      old.mode != mode ||
+      old.heading != heading ||
+      old.bearing != bearing ||
+      old.distance != distance;
 }
