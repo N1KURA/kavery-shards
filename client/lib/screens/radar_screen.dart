@@ -1,5 +1,9 @@
 // Радар MVP-1 (ТЗ 4.1): круг, точки-осколки, стрелка компаса, дистанция,
 // «тепло/холодно», TTL, кнопка «Подписать» (<30 м). Без карты (ТЗ 4.3).
+//
+// Финальный список п.1, п.5: радар открывается сразу (онбординг не
+// блокирует); запросы НЕ отправляются, пока не получена сессия (register);
+// статус сессии/ошибки показывается текстом, при ошибке — кнопка «Повторить».
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -8,10 +12,14 @@ import 'package:geolocator/geolocator.dart';
 import 'package:provider/provider.dart';
 
 import '../main.dart';
+import '../services/api_client.dart';
 import '../services/compass_service.dart';
 import '../models.dart';
+import 'onboarding_screen.dart';
 import 'profile_screen.dart';
 import 'signing_screen.dart';
+
+enum SessionPhase { waiting, ok, error }
 
 class RadarScreen extends StatefulWidget {
   const RadarScreen({super.key});
@@ -26,30 +34,64 @@ class _RadarScreenState extends State<RadarScreen> {
   double? _heading;
   Timer? _tick;
   StreamSubscription<Position>? _geo;
-  String _status = '';
+  SessionPhase _phase = SessionPhase.waiting;
+  String _error = '';
 
   @override
   void initState() {
     super.initState();
     CompassService.instance.start();
-    _start();
+    _startGeo();
+    _connectSession();
+    // Тик TTL запускается только при появлении осколка (_ensureTick) —
+    // без осколка таймер не нужен (и не висит в тестах).
   }
 
-  Future<void> _start() async {
+  /// Периодический тик для обратного отсчёта TTL активного осколка.
+  void _ensureTick() {
+    if (_spawn != null && _tick == null) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+    } else if (_spawn == null && _tick != null) {
+      _tick?.cancel();
+      _tick = null;
+    }
+  }
+
+  /// Геопоток: ошибки (нет разрешения/плагина) не роняют радар.
+  void _startGeo() {
+    _geo?.cancel();
     _geo = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 5),
-    ).listen((p) {
-      setState(() => _me = p);
-      _refresh();
-    });
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
-    // Сессия: повторная регистрация device_id безопасна (сервер вернёт того же игрока).
+      locationSettings:
+          const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 5),
+    ).listen(
+      (p) {
+        _me = p;
+        _refresh();
+        setState(() {});
+      },
+      onError: (_) {/* радар живёт без GPS: ждём следующий фикс */},
+    );
+  }
+
+  /// Сессия: повторная регистрация device_id безопасна (сервер вернёт
+  /// того же игрока). До получения токена радар запросов не шлёт.
+  Future<void> _connectSession() async {
+    setState(() => _phase = SessionPhase.waiting);
     final session = context.read<Session>();
     try {
       await session.attachIfNeeded();
-      setState(() => _status = '');
+      if (!mounted) return;
+      setState(() {
+        _phase = SessionPhase.ok;
+        _error = '';
+      });
+      _refresh();
     } catch (e) {
-      setState(() => _status = 'Сервер недоступен: $e');
+      if (!mounted) return;
+      setState(() {
+        _phase = SessionPhase.error;
+        _error = '$e';
+      });
     }
   }
 
@@ -62,8 +104,18 @@ class _RadarScreenState extends State<RadarScreen> {
     if (!session.hasToken) {
       try {
         await session.attachIfNeeded();
-      } catch (_) {/* повторим на следующем кадре GPS */}
-      if (!session.hasToken) return;
+      } catch (_) {
+        if (mounted && _phase != SessionPhase.error) {
+          setState(() => _phase = SessionPhase.waiting);
+        }
+        return;
+      }
+      if (mounted && _phase != SessionPhase.ok) {
+        setState(() {
+          _phase = SessionPhase.ok;
+          _error = '';
+        });
+      }
     }
     try {
       // 1) поблизости (радар радиусом из настроек);
@@ -77,8 +129,29 @@ class _RadarScreenState extends State<RadarScreen> {
         if (d <= 500) { spawn = s; break; }
       }
       spawn ??= await session.api.scan(at: GeoPoint(lat: me.latitude, lng: me.longitude));
-      setState(() => _spawn = spawn);
-    } catch (_) {/* тихий радар: сеть вернётся */}
+      if (!mounted) return;
+      setState(() {
+        _spawn = spawn;
+        _error = '';
+        _phase = SessionPhase.ok;
+      });
+      _ensureTick();
+    } catch (e) {
+      // Ошибка запроса (в т.ч. 401 после авто-повтора): показываем статус
+      // и кнопку «Повторить», радар продолжает работать.
+      if (!mounted) return;
+      setState(() {
+        _error = '$e';
+        if (e is ApiException && e.statusCode == 401) {
+          _phase = SessionPhase.error;
+        }
+      });
+    }
+  }
+
+  /// Кнопка «Повторить»: пересоздать сессию (register) и обновить радар.
+  Future<void> _retry() async {
+    await _connectSession();
   }
 
   @override
@@ -87,6 +160,17 @@ class _RadarScreenState extends State<RadarScreen> {
     _geo?.cancel();
     _tick?.cancel();
     super.dispose();
+  }
+
+  String get _statusText {
+    switch (_phase) {
+      case SessionPhase.waiting:
+        return 'Сессия: получаем токен (register)…';
+      case SessionPhase.error:
+        return 'Ошибка сессии: $_error';
+      case SessionPhase.ok:
+        return _error.isEmpty ? '' : 'Ошибка: $_error';
+    }
   }
 
   @override
@@ -101,11 +185,19 @@ class _RadarScreenState extends State<RadarScreen> {
     }
     final canSign = distance != null && distance <= 30; // ТЗ 4.1: <30 м
     final warm = distance != null && distance <= 100;
+    final status = _statusText;
+    final hasProblem = _phase == SessionPhase.error || _error.isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Kavery Shards'),
         actions: [
+          IconButton(
+            tooltip: 'Инструкция',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const OnboardingScreen())),
+          ),
           IconButton(
             icon: const Icon(Icons.person),
             onPressed: () => Navigator.of(context).push(
@@ -149,8 +241,24 @@ class _RadarScreenState extends State<RadarScreen> {
                   style: TextStyle(color: Colors.amberAccent)),
           ] else
             const Text('Осколков рядом нет — сканируем зону…'),
-          if (_status.isNotEmpty)
-            Text(_status, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+          if (status.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(status,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      color: hasProblem ? Colors.redAccent : Colors.white54,
+                      fontSize: 12)),
+            ),
+          if (hasProblem)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: OutlinedButton.icon(
+                onPressed: _retry,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Повторить'),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.all(24),
             child: SizedBox(

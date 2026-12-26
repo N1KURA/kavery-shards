@@ -1,18 +1,17 @@
 // Kavery Shards MVP-1 — точка входа (ТЗ v1.1, раздел 4):
-// онбординг → радар → подписание → профиль. Без карт, лидербордов, лута (ТЗ 4.3).
+// радар → подписание → профиль. Без карт, лидербордов, лута (ТЗ 4.3).
 //
-// Адрес сервера Shards: вводится в онбординге/настройках (secure storage,
-// фоллбек — SharedPreferences), dart-define SHARDS_URL — только fallback.
-// Сессия (device_id + токены) восстанавливается при старте; без токена
-// радар не отправляет запросов (services/api_client.dart).
+// Финальный список п.1: онбординг запуск НЕ блокирует — приложение сразу
+// открывает радар, сессия (register) добирается в фоне до любых запросов.
+// Адрес сервера: по умолчанию http://92.242.61.243:8080 (SharedPreferences,
+// TokenStore), меняется в профиле; онбординг доступен из радара как
+// справка/инструкция. Приватный ключ Kavery в приложение НЕ вводится.
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import 'screens/onboarding_screen.dart';
 import 'screens/radar_screen.dart';
 import 'services/api_client.dart';
 import 'services/server_config.dart';
-import 'services/token_store.dart';
 import 'services/ws_client.dart';
 
 void main() {
@@ -21,7 +20,7 @@ void main() {
 }
 
 /// Перезапуск приложения без «переустановки»: после смены адреса сервера
-/// (онбординг/настройки) сессия пересоздаётся с новым URL из secure storage.
+/// (настройки/онбординг) сессия пересоздаётся с новым URL.
 class RestartWidget extends StatefulWidget {
   const RestartWidget({super.key, required this.child});
 
@@ -47,25 +46,21 @@ class _RestartWidgetState extends State<RestartWidget> {
       KeyedSubtree(key: _key, child: widget.child);
 }
 
-/// Глобальная сессия MVP-1: API-клиент + WS + профиль.
+/// Глобальная сессия MVP-1: API-клиент + WS.
 class Session extends ChangeNotifier {
   final ApiClient api;
   final ServerConfig server;
   WsClient? ws;
-  bool onboarded = false;
   String? errorMessage;
 
   Session._(this.api, this.server);
 
+  /// Сессия создаётся мгновенно: без сетевых вызовов и без гейтов.
+  /// Регистрация device_id (ensureSession) происходит в радаре ДО любых
+  /// запросов (services/api_client.dart); онбординг запуск не блокирует.
   static Future<Session> create() async {
-    // Адрес сервера: secure storage → dart-define SHARDS_URL → дефолт пилота.
     final server = await ServerConfig.load();
-    final api = ApiClient(baseUrl: server.httpUrl);
-    // Есть ли сохранённая сессия: refresh token (secure storage → prefs).
-    final hasRefresh = (await TokenStore.read('shards.refresh'))?.isNotEmpty ?? false;
-    final onboardedFlag = await TokenStore.read('shards.onboarded') == '1';
-    final session = Session._(api, server);
-    session.onboarded = hasRefresh || onboardedFlag;
+    final session = Session._(ApiClient(baseUrl: server.httpUrl), server);
     return session;
   }
 
@@ -77,9 +72,9 @@ class Session extends ChangeNotifier {
   /// Сессия готова (токен получен) — радар может слать запросы.
   bool get hasToken => api.hasSession;
 
-  /// Регистрация/перевод device_id (ТЗ 3.3): сервер возвращает того же игрока
-  /// при повторной регистрации. Вызывается при первом входе в радар, ДО любых
-  /// запросов радара (гейт: без токена запросы не отправляются).
+  /// Регистрация/перевод device_id (ТЗ 3.3): сервер возвращает того же
+  /// игрока при повторной регистрации. Вызывается при входе в радар ДО
+  /// любых запросов (гейт: без токена запросы не отправляются).
   Future<void>? _attachFuture;
 
   Future<void> attachIfNeeded() {
@@ -90,12 +85,13 @@ class Session extends ChangeNotifier {
   }
 
   Future<void> _attachNow() async {
-    // Авторегистрация/восстановление сессии (secure storage → prefs).
+    // Авторегистрация/восстановление сессии (TokenStore: память + prefs).
     await api.ensureSession();
     ApiClientHolder.instance = api;
-    // Привязка кошелька Kavery: адрес из онбординга/профиля отправляем на
-    // сервер, если он отличается от уже привязанного (только публичный адрес).
-    final addr = await TokenStore.read(ApiClient.kaveryAddressKey);
+    // Привязка кошелька Kavery: адрес, сохранённый в настройках, отправляем
+    // на сервер, если он отличается от уже привязанного (только публичный
+    // адрес). Пустой адрес — норма (можно привязать позже в профиле).
+    final addr = await api.kaveryAddress;
     if (addr != null && addr.isNotEmpty) {
       try {
         final p = await api.me();
@@ -125,6 +121,7 @@ class ShardsApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
+      // Радар сразу: онбординг не блокирует запуск (финальный список п.1).
       home: FutureBuilder<Session>(
         future: Session.create(),
         builder: (context, snap) {
@@ -133,9 +130,7 @@ class ShardsApp extends StatelessWidget {
           }
           return ChangeNotifierProvider.value(
             value: snap.data!,
-            child: snap.data!.onboarded
-                ? const RadarScreen()
-                : const OnboardingScreen(),
+            child: const RadarScreen(),
           );
         },
       ),
