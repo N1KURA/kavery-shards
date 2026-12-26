@@ -4,6 +4,12 @@
 #   job apk: flutter analyze + сборка APK прямо из client/ репозитория
 #            (без zip-архивов; недостающие файлы Android-обёртки дописывает
 #            flutter create, бинарники gradle-wrapper и иконки — часть шаблона).
+# Сборка DEBUG (flutter build apk --debug --target-platform android-arm64):
+#   release-сборка падала в CI («Could not receive a message from the daemon»),
+#   для пилота debug-APK достаточно; память Gradle ограничена в
+#   client/android/gradle.properties (jvmargs -Xmx2G, MaxMetaspaceSize 512m,
+#   daemon=false, workers.max=1), при ошибке Gradle печатает полный stacktrace
+#   (org.gradle.logging.stacktrace=all там же).
 # APK появляется в Artifacts запуска (kavery-shards-apk) вместе с sha256.
 # Адрес сервера больше НЕ обязан быть вшит при сборке: он вводится в
 # онбординге/настройках приложения и хранится в secure_storage.
@@ -46,7 +52,7 @@ jobs:
         run: go test ./...
 
   apk:
-    name: flutter analyze + APK (arm64)
+    name: flutter analyze + APK (arm64, debug)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,22 +103,23 @@ jobs:
         working-directory: client
         run: flutter create --project-name kavery_shards --org app.kavery.shards --platforms android . --suppress-analytics
 
-      - name: Собрать APK (release, arm64; подпись debug-ключом — пилот)
+      - name: Собрать APK (debug, arm64; память Gradle ограничена в gradle.properties)
         working-directory: client
         run: |
-          flutter build apk --release \
+          flutter build apk --debug \
             --target-platform android-arm64 \
             --dart-define=SHARDS_URL="${{ inputs.shards_url || env.SHARDS_URL_DEFAULT }}" \
             --suppress-analytics
 
       - name: Имя артефакта + sha256
         run: |
-          cp client/build/app/outputs/flutter-apk/app-release.apk kavery-shards.apk
+          cp client/build/app/outputs/flutter-apk/app-debug.apk kavery-shards.apk
           sha256sum kavery-shards.apk | tee kavery-shards.apk.sha256
           {
             echo "## APK готов ✅"
             echo ""
-            echo "- Артефакт **kavery-shards-apk** внизу этой страницы (APK + sha256)"
+            echo "- Артефакт **kavery-shards-apk** внизу этой страницы (APK debug + sha256)"
+            echo "- Сборка: debug, android-arm64 (пилот; release включим после настройки подписи)"
             echo "- Fallback-адрес сервера в сборке: \`${{ inputs.shards_url || env.SHARDS_URL_DEFAULT }}\`"
             echo "- Реальный адрес вводится в онбординге/настройках приложения и сохраняется на устройстве"
           } >> "$GITHUB_STEP_SUMMARY"
