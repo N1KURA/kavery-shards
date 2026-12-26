@@ -1,12 +1,14 @@
 // Профиль MVP-1 (ТЗ 4.1): баланс, аттестации, репутация, настройки,
 // история + кооп-цель сезона (без лидербордов, ТЗ 1.2) + батчи цепи (ТЗ 6).
-// Плюс адрес сервера Shards (secure storage; смена → перезапуск сессии).
+// Плюс ID игрока, адрес кошелька Kavery (привязка через PATCH /me/wallet;
+// приватный ключ НЕ вводится) и адрес сервера Shards.
 import 'package:flutter/material.dart';
 
 import '../main.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../services/server_config.dart';
+import '../services/token_store.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -106,6 +108,74 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  /// Диалог привязки адреса кошелька Kavery («0x» + 40 hex).
+  /// Сохранение: PATCH /api/v1/me/wallet + локальное хранилище (чтобы адрес
+  /// уходил при перерегистрации). Приватный ключ в приложение НЕ вводится.
+  Future<void> _editWallet(BuildContext context) async {
+    final api = ApiClientHolder.instance;
+    if (api == null) return;
+    final p = _profile;
+    final ctl = TextEditingController(text: p?.kaveryAddress ?? '');
+    String? error;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          title: const Text('Адрес Kavery'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Только публичный адрес (0x + 40 hex) для будущих '
+                  'выплат монет. Приватный ключ вводить нельзя — он остаётся '
+                  'в твоём кошельке.',
+                  style: TextStyle(fontSize: 13)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctl,
+                enableSuggestions: false,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: 'Адрес Kavery (0x…)',
+                  hintText: '0x + 40 hex-символов',
+                  border: const OutlineInputBorder(),
+                  errorText: error,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final addr = ctl.text.trim();
+                if (!isValidKaveryAddress(addr)) {
+                  setDialogState(() =>
+                      error = 'Формат: 0x + 40 hex-символов (0-9, a-f, A-F)');
+                  return;
+                }
+                try {
+                  final updated = await api.setWallet(addr);
+                  await TokenStore.write(ApiClient.kaveryAddressKey, addr);
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop(true);
+                  _profile = updated;
+                } catch (e) {
+                  setDialogState(() => error = '$e');
+                }
+              },
+              child: const Text('Сохранить'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      setState(() {}); // обновить карточку профиля
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = _profile;
@@ -117,10 +187,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
               padding: const EdgeInsets.all(16),
               children: [
                 Card(
-                  child: ListTile(
-                    leading: const Icon(Icons.account_balance_wallet),
-                    title: Text('${p.balanceCoins} монет'),
-                    subtitle: Text('репутация ${p.reputation} · всего аттестаций в батчах: ${_batches.fold<int>(0, (s, b) => s + b.count)}'),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text('${p.balanceCoins} монет',
+                          style: Theme.of(context).textTheme.titleLarge),
+                      const SizedBox(height: 4),
+                      Text('репутация ${p.reputation} · всего аттестаций в батчах: ${_batches.fold<int>(0, (s, b) => s + b.count)}'),
+                      const Divider(height: 20),
+                      Text('ID игрока: ${p.id}',
+                          style: Theme.of(context).textTheme.bodySmall),
+                      const SizedBox(height: 8),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.account_balance_wallet_outlined),
+                        title: Text(p.kaveryAddress.isEmpty
+                            ? 'Адрес Kavery: не привязан'
+                            : 'Адрес Kavery: ${p.kaveryAddress}'),
+                        subtitle: const Text('нажми, чтобы привязать/изменить (0x + 40 hex)'),
+                        onTap: () => _editWallet(context),
+                      ),
+                    ]),
                   ),
                 ),
                 const SizedBox(height: 12),

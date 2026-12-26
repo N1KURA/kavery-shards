@@ -57,6 +57,14 @@ class _RadarScreenState extends State<RadarScreen> {
     final me = _me;
     if (me == null) return;
     final session = context.read<Session>();
+    // Гейт: радар не шлёт запросов без токена. Если сессии нет — пробуем
+    // авторегистрацию/восстановление (single-flight; сервер мог вернуться).
+    if (!session.hasToken) {
+      try {
+        await session.attachIfNeeded();
+      } catch (_) {/* повторим на следующем кадре GPS */}
+      if (!session.hasToken) return;
+    }
     try {
       // 1) поблизости (радар радиусом из настроек);
       final list = await session.api.nearby(
