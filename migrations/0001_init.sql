@@ -92,15 +92,17 @@ CREATE TABLE IF NOT EXISTS zones (
 );
 
 -- Rate limit (ТЗ 3.2 п.7): ≤6/час, ≤30/день; дублирует Redis-счётчики.
+-- «window» — зарезервированное слово PostgreSQL: только в кавычках.
 CREATE TABLE IF NOT EXISTS rate_limits (
     user_id    UUID NOT NULL,
-    window     TEXT NOT NULL,                              -- 'hour:2026122513' | 'day:20261225'
+    "window"   TEXT NOT NULL,                              -- 'hour:2026122513' | 'day:20261225'
     count      INT  NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, window)
+    PRIMARY KEY (user_id, "window")
 );
 
--- ══ OSM-слой (ТЗ 5): заполняется scripts/osm_import.sh раз в сутки ══
+-- ══ OSM-слой (ТЗ 5): заполняется динамическим osmfetch (Overpass по bbox
+-- вокруг GPS игрока) либо разово scripts/osm_import.sh ══
 
 CREATE TABLE IF NOT EXISTS osm_pedestrian_zones (
     osm_zone_id TEXT PRIMARY KEY,
@@ -121,3 +123,13 @@ CREATE TABLE IF NOT EXISTS osm_footways (
     geom   GEOMETRY(LineString, 4326) NOT NULL            -- достижимость (ТЗ 3.1 п.2)
 );
 CREATE INDEX IF NOT EXISTS osm_foot_gix ON osm_footways USING GIST (geom);
+
+-- Отметки динамической выгрузки OSM (osmfetch): bbox строится вокруг GPS
+-- игрока, фиксированных координат нет; TTL проверяется по fetched_at.
+CREATE TABLE IF NOT EXISTS osm_fetches (
+    id         BIGSERIAL PRIMARY KEY,
+    center     GEOMETRY(Point, 4326) NOT NULL,
+    radius_m   INT NOT NULL,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS osm_fetches_gix ON osm_fetches USING GIST (center);
