@@ -6,7 +6,15 @@
 // Поле «Адрес Kavery (0x…)» — необязательное; пустое значение не ломает
 // регистрацию и радар, привязать можно позже в профиле.
 // Приватный ключ Kavery в приложение НЕ вводится.
+//
+// Правки:
+//   • слайд «Сервер» скроллится (fix BOTTOM OVERFLOWED BY 7.6 PIXELS
+//     на низких экранах — контент больше не вылезает за разметку);
+//   • поле адреса Kavery защищено фильтром ввода: клавиатура/автокоррекция
+//     не могут вставить или подменить символ — сохраняется ПОЛНЫЙ
+//     «0x» + 40 hex (42 символа) без обрезки (валидация на 42 не менялась).
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../main.dart';
@@ -214,63 +222,86 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   /// Слайд «Сервер»: адрес REST-сервера Shards, МОЖНО ОСТАВИТЬ ПУСТЫМ
   /// (тогда — сохранённый адрес или дефолт пилота); WS считается сам.
+  /// Фикс «BOTTOM OVERFLOWED BY 7.6 PIXELS»: слайд скроллится, когда
+  /// контент не влезает (низкие экраны/крупный шрифт), и центрируется,
+  /// когда влезает.
   Widget _serverSlide(BuildContext context) {
     final cfg = _cfg;
-    return Padding(
-      padding: const EdgeInsets.all(28),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Icon(Icons.dns, size: 96, color: Theme.of(context).colorScheme.primary),
-          const SizedBox(height: 24),
-          Text('Сервер', textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.headlineMedium),
-          const SizedBox(height: 12),
-          Text('Можно пропустить: если не вводить, используется адрес по '
-              'умолчанию. WebSocket вычисляется сам (http→ws, https→wss, + /ws).',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyLarge),
-          const SizedBox(height: 24),
-          TextField(
-            controller: _serverCtl,
-            keyboardType: TextInputType.url,
-            enableSuggestions: false,
-            autocorrect: false,
-            decoration: InputDecoration(
-              labelText: 'Адрес сервера Shards — можно пропустить',
-              hintText: 'по умолчанию: http://92.242.61.243:8080',
-              border: const OutlineInputBorder(),
-              errorText: _serverError,
+    return LayoutBuilder(
+      builder: (context, box) => SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: box.maxHeight),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.dns,
+                    size: 96, color: Theme.of(context).colorScheme.primary),
+                const SizedBox(height: 24),
+                Text('Сервер',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.headlineMedium),
+                const SizedBox(height: 12),
+                Text('Можно пропустить: если не вводить, используется адрес по '
+                    'умолчанию. WebSocket вычисляется сам (http→ws, https→wss, + /ws).',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyLarge),
+                const SizedBox(height: 24),
+                TextField(
+                  controller: _serverCtl,
+                  keyboardType: TextInputType.url,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  decoration: InputDecoration(
+                    labelText: 'Адрес сервера Shards — можно пропустить',
+                    hintText: 'по умолчанию: http://92.242.61.243:8080',
+                    border: const OutlineInputBorder(),
+                    errorText: _serverError,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // Адрес кошелька Kavery: только публичный адрес для будущих выплат;
+                // приватный ключ в приложение НЕ вводится. Пустое — норма.
+                // Фильтр ввода: разрешены только символы адреса (0x + hex) —
+                // клавиатура не может вставить пробел/тире и «обрезать» адрес;
+                // сохраняется ПОЛНЫЙ 42-символьный адрес (валидация ниже не менялась).
+                TextField(
+                  controller: _walletCtl,
+                  keyboardType: TextInputType.text,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp(r'[0-9a-fA-FxX]')),
+                  ],
+                  onChanged: (_) => setState(() {}), // живой счётчик символов
+                  decoration: InputDecoration(
+                    labelText: 'Адрес Kavery (0x…) — необязательно',
+                    hintText: 'можно оставить пустым, ввести в профиле',
+                    border: const OutlineInputBorder(),
+                    errorText: _walletError,
+                    helperText: 'Для будущих выплат монет; приватный ключ вводить нельзя',
+                    helperMaxLines: 2,
+                    counterText: _walletCtl.text.isEmpty
+                        ? null
+                        : '${_walletCtl.text.length} символов (полный адрес — 42: 0x + 40 hex)',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (cfg != null)
+                  Text('Сейчас используется: ${cfg.httpUrl} (${cfg.source})\n'
+                      'WS: ${cfg.wsUrl}',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: Colors.white54)),
+              ],
             ),
           ),
-          const SizedBox(height: 12),
-          // Адрес кошелька Kavery: только публичный адрес для будущих выплат;
-          // приватный ключ в приложение НЕ вводится. Пустое — норма.
-          TextField(
-            controller: _walletCtl,
-            keyboardType: TextInputType.text,
-            enableSuggestions: false,
-            autocorrect: false,
-            decoration: InputDecoration(
-              labelText: 'Адрес Kavery (0x…) — необязательно',
-              hintText: 'можно оставить пустым, ввести в профиле',
-              border: const OutlineInputBorder(),
-              errorText: _walletError,
-              helperText: 'Для будущих выплат монет; приватный ключ вводить нельзя',
-              helperMaxLines: 2,
-            ),
-          ),
-          const SizedBox(height: 12),
-          if (cfg != null)
-            Text('Сейчас используется: ${cfg.httpUrl} (${cfg.source})\n'
-                'WS: ${cfg.wsUrl}',
-                textAlign: TextAlign.center,
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: Colors.white54)),
-        ],
+        ),
       ),
     );
   }

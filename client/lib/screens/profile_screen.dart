@@ -5,6 +5,13 @@
 //
 // Финальный список п.6: таймаут 5 с, перехват ошибок, текст ошибки и кнопка
 // «Повторить» — никакого бесконечного спиннера.
+//
+// Правки:
+//   • кооп-цель «Город собрал X / N» — реальные данные GET /api/v1/season/goal
+//     (до этого был захардкожен «0 / 1000» и нулевой прогресс);
+//   • «всего аттестаций в батчах» — из поля me того же эндпоинта:
+//     полный счёт БЕЗ пагинации /chain/batches, обновляется при каждом
+//     открытии профиля и по pull-to-refresh (раньше показывалось устаревшее).
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -26,6 +33,7 @@ class ProfileScreen extends StatefulWidget {
 class _ProfileScreenState extends State<ProfileScreen> {
   Profile? _profile;
   List<Batch> _batches = const [];
+  SeasonGoal? _season; // кооп-цель сезона + полный счёт аттестаций игрока
   String? _error;
   bool _loading = false;
   ServerConfig? _cfg;
@@ -49,10 +57,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
       final cfg = await ServerConfig.load();
       final p = await api.me().timeout(profileTimeout);
       final b = await api.batches(limit: 20).timeout(profileTimeout);
+      // Кооп-цель сезона: если сервер старый и /season/goal нет — профиль
+      // всё равно откроется (цель считается по батчам как раньше).
+      SeasonGoal? season;
+      try {
+        season = await api.seasonGoal().timeout(profileTimeout);
+      } catch (_) {/* /season/goal недоступен — не валим профиль */}
       if (!mounted) return;
       setState(() {
         _profile = p;
         _batches = b;
+        _season = season;
         _cfg = cfg;
         _error = null;
         _loading = false;
@@ -234,7 +249,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ),
       );
     } else {
-      body = ListView(
+      final season = _season;
+      // «Всего аттестаций в батчах»: полный счёт из /season/goal (поле me —
+      // без пагинации); если эндпоинт недоступен — сумма по загруженным
+      // батчам, как раньше. p — уже non-null (проверки выше), не затеняем.
+      final totalAttestations =
+          season?.me ?? _batches.fold<int>(0, (s, b) => s + b.count);
+      body = RefreshIndicator(
+        onRefresh: _load, // pull-to-refresh: обновить всё при открытии/встряске
+        child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: [
           if (_error != null)
@@ -250,7 +274,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 Text('${p.balanceCoins} монет',
                     style: Theme.of(context).textTheme.titleLarge),
                 const SizedBox(height: 4),
-                Text('репутация ${p.reputation} · всего аттестаций в батчах: ${_batches.fold<int>(0, (s, b) => s + b.count)}'),
+                Text('репутация ${p.reputation} · всего аттестаций в батчах: $totalAttestations'),
                 const Divider(height: 20),
                 Text('ID игрока: ${p.id}',
                     style: Theme.of(context).textTheme.bodySmall),
@@ -273,16 +297,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
           ),
           const SizedBox(height: 12),
-          // Кооп-цель сезона (ТЗ 4.1 п.5): «Город собрал X / 1000».
+          // Кооп-цель сезона (ТЗ 4.1 п.5): «Город собрал X / N» — реальные
+          // данные /season/goal, обновляются при каждом открытии профиля
+          // (раньше стоял захардкоженный «0 / 1000» — цель не росла).
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text('Кооп-цель сезона', style: Theme.of(context).textTheme.titleMedium),
                 const SizedBox(height: 8),
-                const Text('Город собрал 0 / 1000 осколков'),
+                Text('Город собрал ${season?.collected ?? 0} / ${season?.goal ?? 1000} осколков'),
                 const SizedBox(height: 8),
-                const LinearProgressIndicator(value: 0),
+                LinearProgressIndicator(
+                  value: (season == null || season.goal <= 0)
+                      ? null
+                      : ((season.collected / season.goal).clamp(0.0, 1.0)),
+                ),
               ]),
             ),
           ),
@@ -328,6 +358,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               subtitle: Text('root ${b.merkleRoot.substring(0, 12)}… · блок ${b.blockHeight ?? "—"}'),
             ),
         ],
+        ),
       );
     }
     return Scaffold(

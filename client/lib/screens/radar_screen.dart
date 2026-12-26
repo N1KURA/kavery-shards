@@ -17,6 +17,11 @@
 // Финальный список п.1, п.5: радар открывается сразу (онбординг не
 // блокирует); запросы НЕ отправляются, пока не получена сессия (register);
 // статус сессии/ошибки показывается текстом, при ошибке — кнопка «Повторить».
+//
+// Правка «онбординг не блокирует скан»: разрешение на геолокацию
+// запрашивается СРАЗУ при старте приложения (радар — первый экран),
+// не дожидаясь онбординга; как только разрешение выдано — стартует
+// геопоток и обычный цикл сканирования (nearby → scan).
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -53,6 +58,7 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
   StreamSubscription<Position>? _geo;
   SessionPhase _phase = SessionPhase.waiting;
   String _error = '';
+  LocationPermission? _permission;
 
   @override
   void initState() {
@@ -60,10 +66,20 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     CompassService.instance.start();
     _updateRotation();
-    _startGeo();
+    _ensurePermissionsAndGeo(); // разрешение сразу — онбординг не блокирует скан
     _connectSession();
     // Тик TTL запускается только при появлении осколка (_ensureTick) —
     // без осколка таймер не нужен (и не висит в тестах).
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Возврат в приложение (например, после диалога разрешения из
+    // онбординга или из настроек ОС): если геопоток ещё не запущен —
+    // проверяем разрешение снова и стартуем скан.
+    if (state == AppLifecycleState.resumed && _geo == null) {
+      _ensurePermissionsAndGeo();
+    }
   }
 
   @override
@@ -114,6 +130,23 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
       },
       onError: (_) {/* радар живёт без GPS: ждём следующий фикс */},
     );
+  }
+
+  /// Разрешение на геолокацию запрашивается СРАЗУ при старте приложения,
+  /// даже если слайды онбординга ещё не пролистаны (онбординг не блокирует
+  /// скан): только после выдачи разрешения стартует геопоток и скан.
+  Future<void> _ensurePermissionsAndGeo() async {
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.unableToDetermine) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (!mounted) return;
+    setState(() => _permission = perm);
+    if (perm == LocationPermission.whileInUse ||
+        perm == LocationPermission.always) {
+      _startGeo();
+    }
   }
 
   /// Сессия: повторная регистрация device_id безопасна (сервер вернёт
@@ -311,6 +344,20 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
                 _compassProblemText,
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
+              ),
+            ),
+          // Нет разрешения на геолокацию — скан не запустится: подсказка
+          // прямо на радаре (онбординг для этого не обязателен).
+          if (_permission != null &&
+              _permission != LocationPermission.whileInUse &&
+              _permission != LocationPermission.always)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                'Геолокация не разрешена — скан не запустится. '
+                'Дайте доступ или откройте «Инструкция».',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.amberAccent, fontSize: 12),
               ),
             ),
           if (status.isNotEmpty)
