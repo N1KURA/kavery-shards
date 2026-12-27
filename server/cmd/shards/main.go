@@ -24,6 +24,7 @@ import (
         "shards/internal/chainclient"
         "shards/internal/kaverytx"
         "shards/internal/osmfetch"
+        "shards/internal/payout"
         "shards/internal/spawn"
         "shards/internal/store"
         "shards/internal/store/mem"
@@ -96,6 +97,9 @@ func main() {
                 log.Printf("[shards] KAVERY_NODES не задан — батч-фиксация отключена (только PostgreSQL)")
         }
 
+        // ── Выплаты KERY (отдельный ключ от батчей; graceful skip без env) ──
+        paySvc := buildPayoutService(cfg, st)
+
         // ── OSM-источник (ТЗ 1.2, 3.1, 13) ──
         // В pg-режиме — ДИНАМИЧЕСКИЙ источник: Overpass API по bbox вокруг GPS
         // игрока с кэшем в PostGIS (osmfetch). Фиксированных координат нет ни в
@@ -140,6 +144,16 @@ func main() {
                 go b.Run(ctx)
         }
 
+        // ── Выплаты KERY игрокам (PAYOUT_KEY_HEX/PAYOUT_ADDR, отдельный от батчей ключ) ──
+        if paySvc != nil {
+                // payout при принятой аттестации (после начисления баланса в PG);
+                // pending_address → queued при PATCH /api/v1/me/wallet;
+                // serialized воркер: одна tx за раз.
+                attSvc.SetRewardSink(paySvc)
+                deps.OnWalletBound = paySvc.QueueForAddress
+                go paySvc.Run(ctx)
+        }
+
         // ── Фоновые задачи ──
         go expireLoop(ctx, st, time.Minute)
 
@@ -181,6 +195,12 @@ type config struct {
         seasonGoal    int
         overpassURLs  []string
         overpassTTL   time.Duration
+
+        // Выплаты KERY игрокам (отдельный ключ; SERVER_KEY_HEX — только батчи).
+        payoutKeyHex      string
+        payoutAddr        string
+        payoutMaxAttempts int
+        payoutPoll        time.Duration
 }
 
 func loadConfig() config {
@@ -199,6 +219,10 @@ func loadConfig() config {
                 batchInterval: time.Minute,
                 batchMax:      atoiDefault(env("BATCH_MAX", "200"), 200),
                 overpassTTL:   DefaultDuration(env("OVERPASS_TTL", "168h"), osmfetch.DefaultTTL),
+                payoutKeyHex:  env("PAYOUT_KEY_HEX", ""),
+                payoutAddr:    env("PAYOUT_ADDR", ""),
+                payoutMaxAttempts: atoiDefault(env("PAYOUT_MAX_ATTEMPTS", "5"), payout.DefaultMaxAttempts),
+                payoutPoll:    DefaultDuration(env("PAYOUT_POLL", "15s"), payout.DefaultPoll),
         }
         for _, part := range strings.Split(env("OVERPASS_URL", strings.Join(osmfetch.DefaultEndpoints, ",")), ",") {
                 if part = strings.TrimSpace(part); part != "" {
@@ -300,6 +324,52 @@ func nodeNames(nodes []chainclient.NodeConfig) string {
                 names[i] = n.Name + "=" + n.URL
         }
         return strings.Join(names, ", ")
+}
+
+// buildPayoutService — выплаты KERY игрокам (без правок ядра):
+//   - PAYOUT_KEY_HEX не задан (или узлов нет) → nil, выплаты выключены
+//     (graceful skip); батчи работают как раньше, SERVER_KEY_HEX не трогается;
+//   - PAYOUT_ADDR задан и не совпадает с адресом ключа → выплаты отключены
+//     с предупреждением (адрес отправителя определяет ключ).
+func buildPayoutService(cfg config, st store.Store) *payout.Service {
+        if cfg.payoutKeyHex == "" {
+                log.Printf("[shards] PAYOUT_KEY_HEX не задан — выплаты KERY отключены (батчи работают как раньше)")
+                return nil
+        }
+        if len(cfg.kaveryNodes) == 0 {
+                log.Printf("[shards] PAYOUT_KEY_HEX задан, но KAVERY_NODES пуст — выплаты KERY отключены")
+                return nil
+        }
+        pk, err := loadPayoutKey(cfg.payoutKeyHex)
+        if err != nil {
+                log.Printf("[shards] ВНИМАНИЕ: %v — выплаты KERY отключены", err)
+                return nil
+        }
+        from := pk.Address()
+        if cfg.payoutAddr != "" && !strings.EqualFold(strings.TrimSpace(cfg.payoutAddr), from) {
+                log.Printf("[shards] ВНИМАНИЕ: PAYOUT_ADDR=%s не совпадает с адресом ключа PAYOUT_KEY_HEX=%s — выплаты KERY отключены",
+                        strings.TrimSpace(cfg.payoutAddr), from)
+                return nil
+        }
+        pchain, err := chainclient.NewClient(cfg.kaveryNodes, pk)
+        if err != nil {
+                log.Printf("[shards] ВНИМАНИЕ: chain client выплат: %v — выплаты KERY отключены", err)
+                return nil
+        }
+        svc := payout.New(st, pchain, pk, from).
+                WithMaxAttempts(cfg.payoutMaxAttempts).
+                WithPoll(cfg.payoutPoll)
+        log.Printf("[shards] выплаты KERY включены: from=%s (узлы: %s)", from, nodeNames(cfg.kaveryNodes))
+        return svc
+}
+
+// loadPayoutKey — PAYOUT_KEY_HEX: 32 байта hex (cmd/kavery-keygen).
+func loadPayoutKey(hexKey string) (*kaverytx.Key, error) {
+        seed, err := hex.DecodeString(strings.TrimSpace(hexKey))
+        if err != nil || len(seed) != 32 {
+                return nil, fmt.Errorf("PAYOUT_KEY_HEX: ожидается 32 байта hex, получено %d байт", len(seed))
+        }
+        return kaverytx.NewKeyFromSeed(seed)
 }
 
 func expireLoop(ctx context.Context, st store.Store, every time.Duration) {
