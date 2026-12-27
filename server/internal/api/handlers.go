@@ -128,6 +128,12 @@ func (d *Deps) meWallet(w http.ResponseWriter, r *http.Request, userID string) {
                 writeErr(w, http.StatusInternalServerError, err)
                 return
         }
+        // Выплаты KERY: при появлении/смене адреса все pending_address-выплаты
+        // игрока получают адрес и становятся queued. Хук необязателен
+        // (выплаты отключены, если PAYOUT_KEY_HEX не задан).
+        if d.OnWalletBound != nil {
+                d.OnWalletBound(userID, addr)
+        }
         writeJSON(w, http.StatusOK, u)
 }
 

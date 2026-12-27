@@ -29,6 +29,10 @@ type Deps struct {
         // SeasonGoal — цель кооп-цели сезона (SEASON_GOAL, по умолчанию 1000):
         // «Город собрал X / N» в профиле (GET /api/v1/season/goal).
         SeasonGoal int
+        // OnWalletBound — хук выплат KERY (payout.Service.QueueForAddress):
+        // при появлении/смене адреса кошелька все pending_address-выплаты
+        // игрока переводятся в queued. Nil — выплаты отключены.
+        OnWalletBound func(userID, address string)
         Metrics    *Metrics
         Tracker    *ipTracker // «много устройств с одного IP» (ТЗ 3.5)
 }
@@ -93,7 +97,7 @@ func itoa(v int) string {
         }
         if neg {
                 i--
-                b[i] = '-'
+                b[i] = byte('-')
         }
         return string(b[i:])
 }
