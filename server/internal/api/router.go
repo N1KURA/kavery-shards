@@ -97,7 +97,7 @@ func itoa(v int) string {
         }
         if neg {
                 i--
-                b[i] = byte('-')
+                b[i] = '-'
         }
         return string(b[i:])
 }
