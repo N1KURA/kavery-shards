@@ -23,6 +23,8 @@ type Store struct {
         nullifiers   map[string]*nullifierRow
         batches      map[int64]*model.Batch
         batchSeq     int64
+        payouts      map[int64]*model.Payout
+        payoutSeq    int64
 }
 
 type nullifierRow struct {
@@ -40,6 +42,7 @@ func New() *Store {
                 attestations: map[string]*model.Attestation{},
                 nullifiers:   map[string]*nullifierRow{},
                 batches:      map[int64]*model.Batch{},
+                payouts:      map[int64]*model.Payout{},
         }
 }
 
@@ -420,6 +423,71 @@ func (s *Store) Batches(limit int) ([]*model.Batch, error) {
                 }
         }
         return out, nil
+}
+
+// ── Payouts (выплаты KERY игрокам) ──
+
+func (s *Store) CreatePayout(p *model.Payout) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        s.payoutSeq++
+        p.ID = s.payoutSeq
+        cp := *p
+        s.payouts[p.ID] = &cp
+        return nil
+}
+
+func (s *Store) UpdatePayout(p *model.Payout) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        if _, ok := s.payouts[p.ID]; !ok {
+                return store.ErrNotFound
+        }
+        cp := *p
+        s.payouts[p.ID] = &cp
+        return nil
+}
+
+func (s *Store) QueuedPayouts(limit int) ([]*model.Payout, error) {
+        s.mu.RLock()
+        defer s.mu.RUnlock()
+        var out []*model.Payout
+        for i := int64(1); i <= s.payoutSeq && (limit <= 0 || len(out) < limit); i++ {
+                if p, ok := s.payouts[i]; ok && p.Status == model.PayoutStatusQueued {
+                        cp := *p
+                        out = append(out, &cp)
+                }
+        }
+        return out, nil
+}
+
+func (s *Store) QueuePendingPayouts(userID, address string) (int64, error) {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        var n int64
+        for _, p := range s.payouts {
+                if p.UserID == userID && p.Status == model.PayoutStatusPendingAddress {
+                        p.Address = address
+                        p.Status = model.PayoutStatusQueued
+                        n++
+                }
+        }
+        return n, nil
+}
+
+// PayoutsByUser — копии выплат игрока по возрастанию id (тесты/отладка;
+// в pg-режиме аналогичный список даёт SELECT ... FROM payouts WHERE user_id=…).
+func (s *Store) PayoutsByUser(userID string) []*model.Payout {
+        s.mu.RLock()
+        defer s.mu.RUnlock()
+        var out []*model.Payout
+        for i := int64(1); i <= s.payoutSeq; i++ {
+                if p, ok := s.payouts[i]; ok && p.UserID == userID {
+                        cp := *p
+                        out = append(out, &cp)
+                }
+        }
+        return out
 }
 
 func dist(a, b model.GeoPoint) float64 {
