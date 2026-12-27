@@ -157,9 +157,52 @@ DATABASE_URL=postgres://… ./scripts/osm_import.sh <lat> <lng> [radius_m]
 `KAVERY_NODES` (`n1=http://…:7000,n2=http://…:7000`), `BATCH_INTERVAL` (1m),
 `BATCH_MAX` (200), `REWARD_NIT` (1000000 = 1 монета), `PARTNER_MULT` (3.0),
 `OVERPASS_URL` (эндпоинты Overpass через запятую; встроенный список зеркал —
-по умолчанию), `OVERPASS_TTL` (168h — срок годности выгрузки в PostGIS).
+по умолчанию), `OVERPASS_TTL` (168h — срок годности выгрузки в PostGIS),
+`PAYOUT_KEY_HEX`, `PAYOUT_ADDR` (выплаты KERY, см. ниже),
+`PAYOUT_MAX_ATTEMPTS` (5 — попыток до failed), `PAYOUT_POLL` (15s — опрос очереди).
 Фиксированных гео-координат среди переменных нет и не было в проде:
 спавн всегда вокруг GPS каждого активного игрока.
+
+### Выплаты KERY игрокам (без правок ядра Kavery)
+После ПРИНЯТОЙ аттестации (после начисления баланса в PostgreSQL) создаётся
+запись в таблице `payouts` на сумму начисленной награды; serialized воркер
+переводит KERY с выплатного адреса на `users.kavery_address` обычным
+Transfer'ом с fee=0 и пустым data (тот же контур, что у батчей: nonce из
+GET /api/nonce/:addr, POST /api/tx, включение по GET /api/tx/:id — достаточно
+одного узла n1, который формирует блоки; кворум/пиры не нужны).
+
+Настройка (ключ ОТДЕЛЬНЫЙ от батчей, SERVER_KEY_HEX остаётся только для них):
+```bash
+go run ./cmd/kavery-keygen payout     # → PAYOUT_KEY_HEX + PAYOUT_ADDR
+# PAYOUT_ADDR пополняется владельцем (перевод с @nikura); пополнение/свип — на стороне владельца.
+PAYOUT_KEY_HEX=<hex32> PAYOUT_ADDR=0x… KAVERY_NODES=n1=http://…:7000 …
+```
+- Не задан `PAYOUT_KEY_HEX` (или узлов нет) → выплаты выключены (graceful
+  skip), батчи работают как раньше. `PAYOUT_ADDR` сверяется с адресом ключа
+  (адрес отправителя определяет ключ); при расхождении выплаты отключаются
+  с предупреждением в логе.
+- Адреса у игрока нет → payout в статусе `pending_address`; при появлении/
+  смене адреса (`PATCH /api/v1/me/wallet`) все его `pending_address`
+  переходят в `queued`. Адрес есть → сразу `queued`.
+- Воркер — одна сериализованная очередь, одна tx за раз; queued-выплаты
+  одного игрока на один адрес агрегируются в один перевод (сумма).
+- `tx_hash` сохраняется сразу после приёма tx узлом (до включения в блок):
+  после рестарта воркер сначала проверяет статус сохранённой tx — двойная
+  выплата исключена.
+- Узел недоступен → payout остаётся в `queued`, попытка не сжигается, батчи
+  продолжают работать. Ошибка отправки/таймаут включения → attempts+1,
+  ретрай с backoff; после `PAYOUT_MAX_ATTEMPTS` → `failed` + лог.
+
+Проверка на проде:
+```sql
+SELECT id, user_id, address, amount_nit, status, tx_hash, block_height,
+       attempts, error, created_at, sent_at
+FROM payouts ORDER BY id DESC LIMIT 10;
+SELECT status, count(*), sum(amount_nit) FROM payouts GROUP BY status;
+```
+До/после: `GET /api/nonce/:PAYOUT_ADDR` и высота `GET /api/stats` узла n1 —
+после выплаты nonce растёт ровно на число включённых переводов, tx видна в
+`GET /api/tx/:tx_hash` с `block_height`.
 
 ### Flutter-клиент
 `client/` — lib/ + pubspec + Android-обёртки (Gradle с ограничением -Xmx1G).
