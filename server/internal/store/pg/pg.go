@@ -152,6 +152,22 @@ func (s *Store) Migrate() error {
                         radius_m INT NOT NULL,
                         fetched_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
                 `CREATE INDEX IF NOT EXISTS osm_fetches_gix ON osm_fetches USING GIST (center)`,
+                // Выплаты KERY игрокам (PAYOUT_KEY_HEX/PAYOUT_ADDR): зеркало
+                // награды в цепи. Индексы — по user_id (профиль) и status (очередь).
+                `CREATE TABLE IF NOT EXISTS payouts (
+                        id BIGSERIAL PRIMARY KEY,
+                        user_id UUID NOT NULL,
+                        address TEXT NOT NULL DEFAULT '',
+                        amount_nit BIGINT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending_address',
+                        tx_hash TEXT NOT NULL DEFAULT '',
+                        block_height BIGINT NOT NULL DEFAULT 0,
+                        attempts INT NOT NULL DEFAULT 0,
+                        error TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        sent_at TIMESTAMPTZ)`,
+                `CREATE INDEX IF NOT EXISTS payouts_user_idx ON payouts (user_id, created_at)`,
+                `CREATE INDEX IF NOT EXISTS payouts_status_idx ON payouts (status, id)`,
         }
         for _, q := range stmts {
                 if _, err := s.pool.Exec(s.ctx, q); err != nil {
@@ -581,6 +597,76 @@ func (s *Store) Batches(limit int) ([]*model.Batch, error) {
                 out = append(out, &b)
         }
         return out, rows.Err()
+}
+
+// ── Payouts (выплаты KERY игрокам) ──
+
+func (s *Store) CreatePayout(p *model.Payout) error {
+        return s.pool.QueryRow(s.ctx,
+                `INSERT INTO payouts (user_id, address, amount_nit, status, created_at)
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+                p.UserID, p.Address, p.AmountNit, p.Status, p.CreatedAt).Scan(&p.ID)
+}
+
+func (s *Store) UpdatePayout(p *model.Payout) error {
+        ct, err := s.pool.Exec(s.ctx,
+                `UPDATE payouts SET address=$2, status=$3, tx_hash=$4, block_height=$5,
+                 attempts=$6, error=$7, sent_at=$8 WHERE id=$1`,
+                p.ID, p.Address, p.Status, p.TxHash, p.BlockHeight, p.Attempts, p.Error, p.SentAt)
+        if err != nil {
+                return err
+        }
+        if ct.RowsAffected() == 0 {
+                return store.ErrNotFound
+        }
+        return nil
+}
+
+func (s *Store) QueuedPayouts(limit int) ([]*model.Payout, error) {
+        rows, err := s.pool.Query(s.ctx,
+                `SELECT id, user_id::text, address, amount_nit, status, tx_hash, block_height,
+                 attempts, error, created_at, sent_at
+                 FROM payouts WHERE status='queued' ORDER BY id LIMIT $1`, limit)
+        if err != nil {
+                return nil, err
+        }
+        defer rows.Close()
+        var out []*model.Payout
+        for rows.Next() {
+                p, err := scanPayout(rows)
+                if err != nil {
+                        return nil, err
+                }
+                out = append(out, p)
+        }
+        return out, rows.Err()
+}
+
+func (s *Store) QueuePendingPayouts(userID, address string) (int64, error) {
+        ct, err := s.pool.Exec(s.ctx,
+                `UPDATE payouts SET address=$2, status='queued'
+                 WHERE user_id=$1 AND status='pending_address'`, userID, address)
+        if err != nil {
+                return 0, err
+        }
+        return ct.RowsAffected(), nil
+}
+
+func scanPayout(row pgx.Row) (*model.Payout, error) {
+        var p model.Payout
+        var created time.Time
+        var sentAt *time.Time
+        err := row.Scan(&p.ID, &p.UserID, &p.Address, &p.AmountNit, &p.Status, &p.TxHash,
+                &p.BlockHeight, &p.Attempts, &p.Error, &created, &sentAt)
+        if errors.Is(err, pgx.ErrNoRows) {
+                return nil, store.ErrNotFound
+        }
+        if err != nil {
+                return nil, err
+        }
+        p.CreatedAt = created
+        p.SentAt = sentAt
+        return &p, nil
 }
 
 func mapErr(err error) error {
