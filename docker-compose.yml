@@ -14,6 +14,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./migrations/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+      - ./migrations/0002_payouts.sql:/docker-entrypoint-initdb.d/0002_payouts.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U shards -d shards"]
       interval: 5s
@@ -52,6 +53,13 @@ services:
       BATCH_INTERVAL: 1m
       REWARD_NIT: "1000000"
       PARTNER_MULT: "3.0"
+      # Выплаты KERY игрокам (отдельный от батчей ключ, cmd/kavery-keygen payout).
+      # Оба пустые → выплаты выключены (graceful skip), батчи работают как раньше.
+      # PAYOUT_ADDR владелец пополняет сам (перевод с @nikura); SERVER_KEY_HEX — только батчи.
+      PAYOUT_KEY_HEX: ${PAYOUT_KEY_HEX:-}
+      PAYOUT_ADDR: ${PAYOUT_ADDR:-}
+      PAYOUT_MAX_ATTEMPTS: "5"
+      PAYOUT_POLL: 15s
     ports:
       - "8080:8080"
 
