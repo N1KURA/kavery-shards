@@ -98,6 +98,34 @@ type Batch struct {
         SeqTo             int64      `json:"seq_to"`
 }
 
+// Статусы выплаты (выплаты KERY игрокам, ТЗ «выплаты»):
+// pending_address — награда зафиксирована, адреса кошелька у игрока ещё нет;
+// queued — стоит в очереди воркера; sent — включена в блок; failed —
+// исчерпаны попытки (PAYOUT_MAX_ATTEMPTS), требует ручного разбора.
+const (
+        PayoutStatusPendingAddress = "pending_address"
+        PayoutStatusQueued         = "queued"
+        PayoutStatusSent           = "sent"
+        PayoutStatusFailed         = "failed"
+)
+
+// Payout — выплата KERY игроку: обычный Transfer с выплатного адреса
+// (PAYOUT_ADDR → users.kavery_address, fee=0), зеркалит награду,
+// начисленную в PostgreSQL за принятую аттестацию.
+type Payout struct {
+        ID          int64      `json:"id"`
+        UserID      string     `json:"user_id"`
+        Address     string     `json:"address"`                  // получатель («0x» + 40 hex); пусто для pending_address
+        AmountNit   int64      `json:"amount_nit"`               // сумма в нитах (1 KERY = 1 000 000 нит)
+        Status      string     `json:"status"`
+        TxHash      string     `json:"tx_hash,omitempty"`        // id транзакции Kavery (пишется сразу после приёма в узел)
+        BlockHeight int64      `json:"block_height,omitempty"`
+        Attempts    int        `json:"attempts"`
+        Error       string     `json:"error,omitempty"`          // последняя ошибка отправки
+        CreatedAt   time.Time  `json:"created_at"`
+        SentAt      *time.Time `json:"sent_at,omitempty"`
+}
+
 // Zone — закрытая партнёрская зона (ТЗ 5: polygon, reward_multiplier, active_from/to).
 type Zone struct {
         ID               string     `json:"id"`

@@ -50,7 +50,7 @@ type Store interface {
         SetAttestationIncluded(batchID int64, at time.Time, blockHeight int64) error
         // CountAttestations — всего принятых аттестаций по статусу (статистика
         // сезона/кооп-цели). status="" — все принятые (кроме rejected);
-        // иначе — только аттестации с этим статусом («pending»/«batched»). 
+        // иначе — только аттестации с этим статусом («pending»/«batched"). 
         CountAttestations(status string) (int, error)
         // CountAttestationsByUser — то же по одному игроку (профиль:
         // «всего аттестаций в батчах», без ограничения limit пагинации).
@@ -65,6 +65,17 @@ type Store interface {
         CreateBatch(b *model.Batch) error
         UpdateBatch(b *model.Batch) error
         Batches(limit int) ([]*model.Batch, error)
+
+        // Payouts — выплаты KERY игрокам (PAYOUT_KEY_HEX/PAYOUT_ADDR):
+        // запись при успешной аттестации, очередь воркера, привязка адреса.
+        CreatePayout(p *model.Payout) error
+        UpdatePayout(p *model.Payout) error
+        // QueuedPayouts — очередь выплат (status='queued'), старые первыми.
+        QueuedPayouts(limit int) ([]*model.Payout, error)
+        // QueuePendingPayouts — при привязке/смене адреса кошелька все
+        // pending_address-выплаты игрока получают адрес и уходят в queued.
+        // Возвращает число переведённых записей.
+        QueuePendingPayouts(userID, address string) (int64, error)
 }
 
 // Cache — кэш hot-данных (Redis 7+ в prod, mem в тестах).
