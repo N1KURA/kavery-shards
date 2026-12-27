@@ -50,7 +50,7 @@ type Store interface {
         SetAttestationIncluded(batchID int64, at time.Time, blockHeight int64) error
         // CountAttestations — всего принятых аттестаций по статусу (статистика
         // сезона/кооп-цели). status="" — все принятые (кроме rejected);
-        // иначе — только аттестации с этим статусом («pending»/«batched"). 
+        // иначе — только аттестации с этим статусом («pending»/«batched»). 
         CountAttestations(status string) (int, error)
         // CountAttestationsByUser — то же по одному игроку (профиль:
         // «всего аттестаций в батчах», без ограничения limit пагинации).
