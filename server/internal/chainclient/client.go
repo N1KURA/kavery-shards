@@ -19,6 +19,24 @@ import (
 	"shards/internal/kaverytx"
 )
 
+// ErrNodeUnavailable — узел недоступен (транспорт, нет здоровых узлов, 5xx):
+// выплатный воркер оставляет payout в queued и повторяет позже без сжигания
+// попытки; батчер просто повторит тик.
+var ErrNodeUnavailable = errors.New("chainclient: узел Kavery недоступен")
+
+// HTTPStatusError — узел ответил не-200 (в отличие от ErrNodeUnavailable —
+// содержательный ответ: 404 «tx не найдена», 400 «tx отклонена»). 
+type HTTPStatusError struct {
+	Method string
+	URL    string
+	Status int
+	Body   string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.URL, e.Status, truncate([]byte(e.Body), 200))
+}
+
 // NodeConfig — адрес узла Kavery (API-порт, по умолчанию 7000).
 type NodeConfig struct {
 	Name string // "n1"
@@ -110,7 +128,7 @@ func (c *Client) CanonicalNode(ctx context.Context) (NodeConfig, error) {
 		}
 	}
 	if best == nil {
-		return NodeConfig{}, errors.New("нет доступных узлов Kavery")
+		return NodeConfig{}, fmt.Errorf("нет доступных узлов Kavery: %w", ErrNodeUnavailable)
 	}
 	for _, n := range c.nodes {
 		if n.Name == best.Name {
@@ -149,6 +167,54 @@ func (c *Client) SubmitTx(ctx context.Context, dataHex string) (*kaverytx.Signed
 		DataHex:     dataHex,
 	}
 	signed, err := tx.SignAndBuild(c.key)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(signed)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.post(ctx, node.URL+"/api/tx", body)
+	if err != nil {
+		return nil, err
+	}
+	var ack struct {
+		Accepted bool   `json:"accepted"`
+		ID       string `json:"id"`
+		Error    string `json:"error"`
+	}
+	if err := json.Unmarshal(resp, &ack); err != nil {
+		return nil, fmt.Errorf("узел вернул не-JSON: %w", err)
+	}
+	if !ack.Accepted {
+		return nil, fmt.Errorf("узел отклонил транзакцию: %s", ack.Error)
+	}
+	return signed, nil
+}
+
+// SubmitTransfer — обычный Transfer (amount > 0, fee задаёт вызывающий
+// слой; выплаты шлют fee=0) от имени key на адрес to, data пустое.
+// Используется выплатным воркером: PAYOUT_KEY_HEX (PAYOUT_ADDR → адрес
+// игрока). Nonce берётся из узла (GET /api/nonce/:addr = nonce аккаунта +
+// tx в мемпуле) — так же, как для батчей; достаточно одного узла n1.
+func (c *Client) SubmitTransfer(ctx context.Context, key *kaverytx.Key, to string, amount, fee uint64) (*kaverytx.SignedTx, error) {
+	node, err := c.CanonicalNode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := c.fetchNonce(ctx, node, key.Address())
+	if err != nil {
+		return nil, err
+	}
+	tx := &kaverytx.Tx{
+		From:        key.Address(),
+		To:          to,
+		Amount:      amount,
+		Fee:         fee,
+		Nonce:       nonce,
+		TimestampMS: uint64(time.Now().UnixMilli()),
+	}
+	signed, err := tx.SignAndBuild(key)
 	if err != nil {
 		return nil, err
 	}
@@ -243,15 +309,15 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrNodeUnavailable, err)
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrNodeUnavailable, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+		return nil, &HTTPStatusError{Method: http.MethodGet, URL: url, Status: resp.StatusCode, Body: string(b)}
 	}
 	return b, nil
 }
@@ -269,15 +335,15 @@ func (c *Client) post(ctx context.Context, url string, body []byte) ([]byte, err
 			log.Printf("[chainclient] %s недоступен, фоллбек на %s", url, alt)
 			return c.post(ctx, alt, body)
 		}
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrNodeUnavailable, err)
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrNodeUnavailable, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("POST %s: HTTP %d: %s", url, resp.StatusCode, truncate(b, 200))
+		return nil, &HTTPStatusError{Method: http.MethodPost, URL: url, Status: resp.StatusCode, Body: string(b)}
 	}
 	return b, nil
 }

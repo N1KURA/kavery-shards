@@ -37,6 +37,7 @@ type Service struct {
 	cache    store.Cache
 	verifier DeviceVerifier
 	pub      Publisher
+	reward   RewardSink // выплаты KERY (опционально; nil — как раньше)
 	newUUID  func() string
 	now      func() time.Time
 }
@@ -46,10 +47,21 @@ type DeviceVerifier interface {
 	Verify(token string) error
 }
 
+// RewardSink — опциональный хук выплат KERY: вызывается после начисления
+// баланса за ПРИНЯТУЮ аттестацию (после UpdateUser). Реализация — payout.Service;
+// ошибки выплат логирует сам сервис выплат и на приём аттестации не влияют.
+type RewardSink interface {
+	OnAttestationRewarded(userID string, amountNit int64, kaveryAddress string)
+}
+
 // NewService.
 func NewService(st store.Store, c store.Cache, ver DeviceVerifier, pub Publisher, newUUID func() string) *Service {
 	return &Service{store: st, cache: c, verifier: ver, pub: pub, newUUID: newUUID, now: time.Now}
 }
+
+// SetRewardSink — подключить выплаты KERY (payout.Service). Опционально:
+// без хука аттестации работают как раньше (только PostgreSQL).
+func (s *Service) SetRewardSink(rs RewardSink) { s.reward = rs }
 
 // Request — тело POST /api/v1/attestations.
 type Request struct {
@@ -223,6 +235,12 @@ func (s *Service) Submit(userID string, req Request, ip string, ipDevices int) (
 	u.Reputation = clampRep(u.Reputation + anticheat.ReputationDelta(nil))
 	if err := s.store.UpdateUser(u); err != nil {
 		return nil, err
+	}
+	// Выплата KERY: payout на сумму начисленной награды, адрес —
+	// users.kavery_address (queued / pending_address). Хук необязателен;
+	// ошибка выплат логируется сервисом выплат и приём не отменяет.
+	if s.reward != nil {
+		s.reward.OnAttestationRewarded(userID, reward, u.KaveryAddress)
 	}
 	if s.pub != nil {
 		s.pub.PublishBalanceUpdate(userID, u.Balance)
