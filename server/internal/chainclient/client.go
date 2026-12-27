@@ -25,7 +25,7 @@ import (
 var ErrNodeUnavailable = errors.New("chainclient: узел Kavery недоступен")
 
 // HTTPStatusError — узел ответил не-200 (в отличие от ErrNodeUnavailable —
-// содержательный ответ: 404 «tx не найдена», 400 «tx отклонена»). 
+// содержательный ответ: 404 «tx не найдена», 400 «tx отклонена»).
 type HTTPStatusError struct {
 	Method string
 	URL    string
