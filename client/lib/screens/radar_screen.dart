@@ -505,12 +505,10 @@ class _RadarPainter extends CustomPainter {
       final norm = ((distance! / 500).clamp(0.05, 1.0))
           .toDouble(); // радиус радара 500 м
       final pos = c + dirB * (r * norm);
-      canvas.drawLine(
-        c,
-        pos,
-        Paint()
-          ..color = Colors.cyanAccent.withOpacity(0.55)
-          ..strokeWidth = 2);
+      final linePaint = Paint()
+        ..color = Colors.cyanAccent.withOpacity(0.55)
+        ..strokeWidth = 2;
+      canvas.drawLine(c, pos, linePaint);
       canvas.drawCircle(pos, 8, Paint()..color = Colors.cyanAccent);
     }
   }
