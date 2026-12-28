@@ -146,24 +146,24 @@ func buildKeyDescriptionAppID(challenge []byte, secLevel int64, bootState int64,
 		// Реальный телефон: [709] в softwareEnforced, [704] — в teeEnforced.
 		return derSeq(
 			derInt(4),           // attestationVersion
-			drEnum(secLevel),    // attestationSecurityLevel
-			drInt(100),          // keyMintVersion
-			drEnum(secLevel),    // keyMintSecurityLevel
-			drOctet(challenge),  // challenge
-			drOctet([]byte{}),   // uniqueId
-			drSeq(drCtx(709, derOctet(appIDInner))), // softwareEnforced
-			drSeq(drCtx(704, rot)),                  // teeEnforced
+			derEnum(secLevel),   // attestationSecurityLevel
+			derInt(100),         // keyMintVersion
+			derEnum(secLevel),   // keyMintSecurityLevel
+			derOctet(challenge), // challenge
+			derOctet([]byte{}),  // uniqueId
+			derSeq(derCtx(709, derOctet(appIDInner))), // softwareEnforced
+			derSeq(derCtx(704, rot)),                  // teeEnforced
 		)
 	}
 	return derSeq(
 		derInt(4),           // attestationVersion
-		drEnum(secLevel),    // attestationSecurityLevel
-		drInt(100),          // keyMintVersion
-		drEnum(secLevel),    // keyMintSecurityLevel
-		drOctet(challenge),  // challenge
-		drOctet([]byte{}),   // uniqueId
-		drSeq(),             // softwareEnforced
-		drSeq(drCtx(704, rot), drCtx(709, derOctet(appIDInner))), // teeEnforced
+		derEnum(secLevel),   // attestationSecurityLevel
+		derInt(100),         // keyMintVersion
+		derEnum(secLevel),   // keyMintSecurityLevel
+		derOctet(challenge), // challenge
+		derOctet([]byte{}),  // uniqueId
+		derSeq(),            // softwareEnforced
+		derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner))), // teeEnforced
 	)
 }
 
