@@ -1,3 +1,0 @@
-      trace = await collector.collect(onProgress: (n) {
-        if (mounted) setState(() => _recordedPoints = n);
-      });
