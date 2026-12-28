@@ -89,7 +89,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 }
 
                 override fun onCancel(args: Any?) {
-                    rotationSensor?.let { sensorManager?.unregisterListener(this, it) }
+                    rotationSensor?.let { sensorManager?.unregisterListener(this@MainActivity, it) }
                     sink = null
                 }
             }
@@ -244,7 +244,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     }
 
     override fun onDestroy() {
-        rotationSensor?.let { sensorManager?.unregisterListener(this, it) }
+        rotationSensor?.let { sensorManager?.unregisterListener(this@MainActivity, it) }
         super.onDestroy()
     }
 }
