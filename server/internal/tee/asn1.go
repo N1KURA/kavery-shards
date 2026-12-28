@@ -121,3 +121,25 @@ func (n *derNode) walk(fn func(*derNode)) {
 		c.walk(fn)
 	}
 }
+
+// findAuthorizationTag — найти контекстный тег [n] в softwareEnforced или
+// teeEnforced (nil-списки допустимы).
+//
+// Полевой баг CI #96: [709] attestationApplicationId на РЕАЛЬНЫХ устройствах
+// живёт в softwareEnforced — имя пакета и дайджесты подписи APK передаёт
+// Keystore в userspace, TEE лишь записывает blobs (документация Android
+// «Key Attestation»: attestationApplicationId — software-enforced). Поиск
+// только в teeEnforced давал пустой kd.Packages на живом телефоне →
+// 403 apk_package_mismatch, хотя синтетические фикстуры ([709] в
+// teeEnforced) были зелёными. Ищем в обоих списках.
+func findAuthorizationTag(software, teeList *derNode, tag uint64) *derNode {
+	for _, list := range []*derNode{software, teeList} {
+		if list == nil {
+			continue
+		}
+		if n := list.findContext(tag); n != nil {
+			return n
+		}
+	}
+	return nil
+}

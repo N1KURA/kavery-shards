@@ -33,8 +33,12 @@ type Config struct {
 	// APKCertSHA256 — SHA-256 (hex) сертификата подписи APK (env APK_CERT_SHA256,
 	// обязателен): если пуст — аттестации отклоняются (fail-closed, ТЗ п.2.3).
 	APKCertSHA256 string
-	// PackageName — ожидаемый пакет из attestationApplicationId.
-	PackageName string
+	// PackageNames — allowlist ожидаемых пакетов из attestationApplicationId
+	// (env APK_PACKAGE: значения через запятую; пусто → DefaultPackage —
+	// applicationId клиента). Совпадение с ЛЮБЫМ элементом проходит проверку
+	// (ТЗ п.2); текст ошибки называет ожидаемое и фактическое — диагноз
+	// прямо по сообщению на экране телефона.
+	PackageNames []string
 	// RequireVerifiedBoot — требовать verifiedBootState == Verified и залоченный
 	// загрузчик (env REQUIRE_VERIFIED_BOOT, дефолт true; false — только для отладки
 	// на своём устройстве через env, не в коде).
@@ -167,20 +171,29 @@ func (c Config) Verify(chainB64 []string, signatureB64, challengeHex, payload st
 		}
 	}
 
-	// Пакет приложения.
-	pkg := c.PackageName
-	if pkg == "" {
-		pkg = DefaultPackage
+	// Пакет приложения: allowlist (совпадение с любым из ожидаемых).
+	wantPkgs := c.PackageNames
+	if len(wantPkgs) == 0 {
+		wantPkgs = []string{DefaultPackage}
 	}
 	pkgOK := false
-	for _, p := range kd.Packages {
-		if p == pkg {
-			pkgOK = true
+	for _, want := range wantPkgs {
+		for _, p := range kd.Packages {
+			if p == want {
+				pkgOK = true
+				break
+			}
+		}
+		if pkgOK {
 			break
 		}
 	}
 	if !pkgOK {
-		return nil, ErrPackageMismatch
+		// Ошибка называет ожидаемое и фактическое — диагноз по тексту прямо
+		// на экране телефона, без серверных логов (полевой баг CI #96: на
+		// живом устройстве Packages приходил пустым из-за [709]-парсинга).
+		return nil, fmt.Errorf("%w: ожидается один из [%s], в аттестации устройства: [%s]",
+			ErrPackageMismatch, strings.Join(wantPkgs, ", "), strings.Join(kd.Packages, ", "))
 	}
 
 	// SHA-256 сертификата подписи APK — обязательная проверка (ТЗ п.2.3).

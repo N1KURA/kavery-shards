@@ -67,3 +67,30 @@ func TestConsumeUnknown(t *testing.T) {
 		t.Fatal("неизвестный id должен давать ошибку")
 	}
 }
+
+// TestChallengeHexFormat — контракт challenge_hex (полевой баг CI #96:
+// Android-парсер с «0x»-обработкой ломался на nonce, начинающемся с
+// нибблы 0 → «нечётная длина»): чётная длина, ровно 32 символа (16 байт),
+// lowercase hex, декодируется обратно. 64 выпуска — статистика по формату.
+func TestChallengeHexFormat(t *testing.T) {
+	svc := NewService(NewMemStore(), newID)
+	for i := 0; i < 64; i++ {
+		_, issued, err := svc.IssueOut(KindRegister, "", "", "device-1")
+		if err != nil {
+			t.Fatalf("issue: %v", err)
+		}
+		h := issued.ChallengeHex
+		if len(h) != 32 || len(h)%2 != 0 {
+			t.Fatalf("challenge_hex: длина %d (%q), ожидается чётная 32", len(h), h)
+		}
+		for _, c := range h {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				t.Fatalf("challenge_hex: не lowercase hex: %q", h)
+			}
+		}
+		raw, err := hex.DecodeString(h)
+		if err != nil || len(raw) != 16 {
+			t.Fatalf("challenge_hex: не декодируется в 16 байт: %v", err)
+		}
+	}
+}

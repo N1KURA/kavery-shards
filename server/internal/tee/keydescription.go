@@ -93,12 +93,8 @@ func parseKeyDescription(leaf *x509.Certificate) (*KeyDescription, error) {
 		software, teeList := child(), child()
 		// RootOfTrust ищем в teeEnforced (аппаратный источник истины); в
 		// softwareEnforced его не бывает по спецификации.
-		authList := teeList
-		if authList == nil {
-			authList = software
-		}
-		if authList != nil {
-			if rot := authList.findContext(704); rot != nil {
+		if teeList != nil {
+			if rot := teeList.findContext(704); rot != nil {
 				if inner := rot.firstChild(); inner != nil && len(inner.children) >= 3 {
 					kd.HasRootOfTrust = true
 					kd.VerifiedBootKey = inner.children[0].value
@@ -106,17 +102,19 @@ func parseKeyDescription(leaf *x509.Certificate) (*KeyDescription, error) {
 					kd.VerifiedBootState = asInt(inner.children[2])
 				}
 			}
-			// [709] attestationApplicationId (EXPLICIT OCTET STRING); совместимость
-			// со старыми цепочками: [601] applicationId — то же содержимое.
-			appID := authList.findContext(709)
-			if appID == nil {
-				appID = authList.findContext(601)
-			}
-			if appID != nil {
-				if inner := appID.firstChild(); inner != nil {
-					kd.AttestationAppID = inner.value
-					parseAttestationAppID(kd, inner.value)
-				}
+		}
+		// [709] attestationApplicationId (EXPLICIT OCTET STRING); совместимость
+		// со старыми цепочками: [601] applicationId — то же содержимое.
+		// Ищем в ОБОИХ списках авторизаций (см. findAuthorizationTag: на
+		// реальных устройствах [709] — в softwareEnforced, полевой баг CI #96).
+		appID := findAuthorizationTag(software, teeList, 709)
+		if appID == nil {
+			appID = findAuthorizationTag(software, teeList, 601)
+		}
+		if appID != nil {
+			if inner := appID.firstChild(); inner != nil {
+				kd.AttestationAppID = inner.value
+				parseAttestationAppID(kd, inner.value)
 			}
 		}
 		return kd, nil
