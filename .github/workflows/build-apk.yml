@@ -107,7 +107,7 @@ jobs:
         working-directory: client
         run: flutter analyze || true
 
-      - name: flutter test (античит-тесты: trace_hash, TEE-канал, трасса)
+      - name: "flutter test (античит-тесты: trace_hash, TEE-канал, трасса)"
         working-directory: client
         run: flutter test
 
