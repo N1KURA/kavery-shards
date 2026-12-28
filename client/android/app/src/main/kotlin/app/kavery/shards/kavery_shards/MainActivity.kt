@@ -76,9 +76,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     sink = events
                     val sm = sensorManager
                         ?: (getSystemService(SENSOR_SERVICE) as SensorManager).also {
-                        sensorManager = it
-                        rotationSensor = it.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-                    }
+                            sensorManager = it
+                            rotationSensor = it.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+                        }
                     val sensor = rotationSensor
                     if (sensor == null) {
                         events?.error("no_sensor", "rotation vector unavailable", null)
