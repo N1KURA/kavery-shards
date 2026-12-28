@@ -55,7 +55,7 @@ void main() {
         challenge: ch, payloadHashHex: 'spawn-1|abc');
     expect(proof.challengeId, 'ch-1');
     expect(proof.certChain.length, 3, reason: 'лист → промежуточный → корень');
-    expect(proof.signatureBase64, 'c2лн'.length > 0 ? 'c2лн' : 'c2лн');
+    expect(proof.signatureBase64, 'c2ln');
     expect(proof.payloadHashHex, 'spawn-1|abc');
     final j = proof.toJson();
     expect(j['challenge_id'], 'ch-1');
