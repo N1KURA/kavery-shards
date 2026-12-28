@@ -239,7 +239,8 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
     // 1) mock-локация — не сканируем (ТЗ п.3.1).
     final mock = await IntegrityChannel.checkMockLocation();
     if (mock.mock) {
-      throw ApiException(403, 'Обнаружена подмена геолокации — скан запрещён',
+      throw ApiException(403, 'Обнаружена подмена геолокации — скан запрещён '
+          '(${mock.sources.join(", ")})',
           code: 'mock_location');
     }
     // 2) одноразовый challenge (kind=device_proof, привязан к пользователю).
@@ -505,11 +506,11 @@ class _RadarPainter extends CustomPainter {
           .toDouble(); // радиус радара 500 м
       final pos = c + dirB * (r * norm);
       canvas.drawLine(
-          c,
-          pos,
-          Paint()
-            ..color = Colors.cyanAccent.withOpacity(0.55)
-            ..strokeWidth = 2);
+        c,
+        pos,
+        Paint()
+          ..color = Colors.cyanAccent.withOpacity(0.55)
+          ..strokeWidth = 2);
       canvas.drawCircle(pos, 8, Paint()..color = Colors.cyanAccent);
     }
   }

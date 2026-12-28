@@ -76,9 +76,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     sink = events
                     val sm = sensorManager
                         ?: (getSystemService(SENSOR_SERVICE) as SensorManager).also {
-                            sensorManager = it
-                            rotationSensor = it.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-                        }
+                        sensorManager = it
+                        rotationSensor = it.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+                    }
                     val sensor = rotationSensor
                     if (sensor == null) {
                         events?.error("no_sensor", "rotation vector unavailable", null)
@@ -125,7 +125,12 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 sources.add("settings:allow_mock_location")
             }
         } catch (_: Exception) { }
-        // 3) AppOpsManager.OPSTR_MOCK_LOCATION — кто «мокает» локацию сейчас.
+        // 3) AppOpsManager.OPSTR_MOCK_LOCATION: MODE_ALLOWED — только если ИМЕННО ЭТО
+        // приложение выбрано в «Выбор приложения для фиктивных местоположений».
+        // MODE_ERRORED / MODE_IGNORED / MODE_DEFAULT — норма для обычного приложения
+        // (операция ему не разрешена) и признаком подмены НЕ является.
+        // Ранее MODE_ERRORED считался подменой → ложное срабатывание на каждом
+        // устройстве без каких-либо приложений для подмены (403 mock_location).
         try {
             val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
             val mode = appOps.checkOpNoThrow(
@@ -133,7 +138,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 Process.myUid(),
                 packageName
             )
-            if (mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_ERRORED) {
+            if (mode == AppOpsManager.MODE_ALLOWED) {
                 mock = true
                 sources.add("appops:mock_location")
             }
