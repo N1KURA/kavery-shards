@@ -3,10 +3,14 @@
 //   • sensorsAvailable: true/false;
 //   • generateKeyAttestation: certChain + signature → DeviceProof с challenge_id;
 //   • недоступный Keystore/TEE → IntegrityException (без фоллбеков);
-//   • DeviceChallenge TTL.
+//   • DeviceChallenge TTL;
+//   • DeviceIdentity: случайный UUID v4 вместо удалённого хардкод-фоллбека
+//     «11111111-…» (полевой баг: все установки с одним device_id).
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kavery_shards/models.dart';
 import 'package:kavery_shards/services/device_attestation.dart';
+import 'package:kavery_shards/services/token_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fake_integrity.dart';
 
@@ -80,5 +84,43 @@ void main() {
     expect(ch.challengeId, 'ch-2');
     expect(ch.challengeHex, testChallengeHex);
     expect(ch.ttlSeconds, inInclusiveRange(55, 60));
+  });
+
+  group('DeviceIdentity (device_id)', () {
+    setUp(() {
+      TokenStore.resetForTests();
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    test('deviceId: валидный случайный UUID v4, не старый sentinel', () async {
+      final id = await DeviceIdentity().deviceId;
+      expect(DeviceIdentity.isValidUUIDv4(id), isTrue);
+      expect(id, isNot(DeviceIdentity.legacyDefaultDeviceId));
+    });
+
+    test('deviceId: сохраняется — повторный вызов вернёт тот же id', () async {
+      final di = DeviceIdentity();
+      final a = await di.deviceId;
+      final b = await di.deviceId;
+      expect(a, b);
+      expect(await TokenStore.read('shards.device_id'), a);
+    });
+
+    test('deviceId: разные «инсталляции» получают разные id', () async {
+      final a = await DeviceIdentity().deviceId;
+      TokenStore.resetForTests();
+      SharedPreferences.setMockInitialValues({});
+      final b = await DeviceIdentity().deviceId;
+      expect(a, isNot(b));
+      expect(DeviceIdentity.isValidUUIDv4(b), isTrue);
+    });
+
+    test('deviceId: сохранённый старый sentinel заменяется новым', () async {
+      await TokenStore.write(
+          'shards.device_id', DeviceIdentity.legacyDefaultDeviceId);
+      final id = await DeviceIdentity().deviceId;
+      expect(id, isNot(DeviceIdentity.legacyDefaultDeviceId));
+      expect(DeviceIdentity.isValidUUIDv4(id), isTrue);
+    });
   });
 }

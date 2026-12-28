@@ -8,6 +8,8 @@
 // Каждый challenge требует НОВОГО ключа (setAttestationChallenge) — Method
 // Channel «kavery/integrity» генерирует одноразовый EC P-256 ключ в
 // AndroidKeyStore и подписывает SHA256(challenge_hex|payload_hash_hex).
+import 'dart:math';
+
 import 'package:flutter/services.dart';
 
 import '../models.dart';
@@ -27,7 +29,7 @@ class IntegrityException implements Exception {
 class IntegrityChannel {
   static const MethodChannel _channel = MethodChannel('kavery/integrity');
 
-  /// Признаки подмены геолокации: {mock: bool, sources: [...]}.
+  /// Признаки подмены геолокации: {mock: bool, sources: [...]}. 
   static Future<MockLocationStatus> checkMockLocation() async {
     try {
       final out = await _channel
@@ -94,19 +96,45 @@ class MockLocationStatus {
   String toString() => mock ? 'mock(${sources.join(",")})' : 'clean';
 }
 
-/// DeviceID (ТЗ 3.3) — остался со времён MVP-1: UUID v4 в TokenStore.
+/// DeviceID (ТЗ 3.3) — случайный UUID v4, генерируется на устройстве при
+/// первом запуске и хранится в TokenStore (SharedPreferences + память).
+///
+/// Хардкод-фоллбек «11111111-…» УДАЛЁН (полевой баг CI #94): каждая свежая
+/// установка получала ОДИН И ТОТ ЖЕ device_id — «одно устройство на всех»,
+/// лимиты и детект «много устройств с одного IP» по device_id не работают.
+/// Теперь id ТОЛЬКО случайный; сохранённое значение-«сентинел» от старых
+/// сборок считается невалидным и заменяется новым случайным UUID v4.
 class DeviceIdentity {
   static const _key = 'shards.device_id';
 
-  /// Дефолтный device_id — валидный UUID v4. Используется, если свой UUID
-  /// создать/сохранить не удалось.
-  static const defaultDeviceId = '11111111-1111-4111-8111-111111111111';
+  /// Сентинел старых сборок (удалённый хардкод-фоллбек): если найден в
+  /// хранилище — генерируем новый UUID v4 вместо него.
+  static const legacyDefaultDeviceId = '11111111-1111-4111-8111-111111111111';
+
+  static final Random _rng = Random.secure();
 
   Future<String> get deviceId async {
     final stored = await TokenStore.read(_key);
-    if (stored != null && isValidUUIDv4(stored)) return stored;
-    await TokenStore.write(_key, defaultDeviceId);
-    return defaultDeviceId;
+    if (stored != null &&
+        stored != legacyDefaultDeviceId &&
+        isValidUUIDv4(stored)) {
+      return stored;
+    }
+    // Свежая установка, повреждённое значение или старый sentinel:
+    // настоящий случайный UUID v4 + сохранение.
+    final id = generateUUIDv4();
+    await TokenStore.write(_key, id);
+    return id;
+  }
+
+  /// Случайный UUID v4 по RFC 4122 (Random.secure): версия 4 и вариант.
+  static String generateUUIDv4() {
+    final b = List<int>.generate(16, (_) => _rng.nextInt(256));
+    b[6] = (b[6] & 0x0f) | 0x40; // версия 4
+    b[8] = (b[8] & 0x3f) | 0x80; // вариант RFC 4122
+    final h = b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+    return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-'
+        '${h.substring(16, 20)}-${h.substring(20, 32)}';
   }
 
   static bool isValidUUIDv4(String s) {

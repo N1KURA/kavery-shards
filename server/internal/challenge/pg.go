@@ -29,9 +29,16 @@ func (p *PGStore) Create(ch *Challenge) error {
 }
 
 // Get — чтение без потребления (валидация привязки до одноразового Consume).
+// user_id/spawn_id/device_id в таблице nullable: register/device_proof-
+// challenge хранят NULL user_id/spawn_id, у attestation-challenge device_id
+// пуст. Без COALESCE pgx при Scan(NULL → *string) возвращает ошибку, которая
+// мапилась на ErrNotFound: живой challenge выглядел «не найденным»
+// (полевой баг: POST /auth/register → 403 challenge_invalid «challenge не
+// найден» при записи в device_challenges с used_at IS NULL; тем же багом
+// был бы сломан и скан с kind=device_proof — spawn_id NULL).
 func (p *PGStore) Get(id string) (*Challenge, error) {
 	row := p.pool.QueryRow(p.ctx,
-		`SELECT user_id::text, spawn_id::text, device_id, nonce, kind, expires_at, used_at
+		`SELECT COALESCE(user_id::text, ''), COALESCE(spawn_id::text, ''), COALESCE(device_id, ''), nonce, kind, expires_at, used_at
 		 FROM device_challenges WHERE id=$1`, id)
 	var ch Challenge
 	var kind string
