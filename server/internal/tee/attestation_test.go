@@ -11,7 +11,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 )
@@ -83,6 +85,7 @@ func derEnum(v int64) []byte {
 }
 
 func derOctet(b []byte) []byte { return derTLV(0x04, b) }
+
 func derBool(v bool) []byte {
 	x := byte(0)
 	if v {
@@ -90,6 +93,7 @@ func derBool(v bool) []byte {
 	}
 	return derTLV(0x01, []byte{x})
 }
+
 func derUTF8(s string) []byte { return derTLV(0x0C, []byte(s)) }
 
 // derCtx — EXPLICIT контекстный тег [n] (constructed, высокий номер ок).
@@ -105,15 +109,41 @@ func concat(items ...[]byte) []byte {
 	return out
 }
 
-// buildKeyDescription — DER KeyDescription по параметрам сценария.
+// buildKeyDescription — DER KeyDescription по параметрам сценария (фикстурный
+// layout: [709] в teeEnforced). Для layout реального телефона —
+// buildKeyDescriptionLoc с appIDInSoftware=true.
 func buildKeyDescription(challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte) []byte {
+	return buildKeyDescriptionLoc(challenge, secLevel, bootState, locked, pkg, apkDigest, false)
+}
+
+// buildKeyDescriptionLoc — DER KeyDescription с выбором размещения [709]
+// attestationApplicationId: appIDInSoftware=false — фикстурный layout (в
+// teeEnforced), true — как на РЕАЛЬНЫХ устройствах (в softwareEnforced:
+// имя пакета и дайджесты APK передаёт Keystore в userspace; полевой баг
+// CI #96 — парсер искал тег только в teeEnforced и на живом телефоне
+// получал пустой Packages → 403 apk_package_mismatch).
+func buildKeyDescriptionLoc(challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte, appIDInSoftware bool) []byte {
 	rot := derSeq(derOctet([]byte("vbkey-test")), derBool(locked), derEnum(bootState), derOctet([]byte("vbhash")))
 	appIDInner := derSeq(
 		derSet(derSeq(derUTF8(pkg), derInt(1))),
 		derSet(derOctet(apkDigest)),
 	)
-	teeList := derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner)))
-	kd := derSeq(
+	teeList := derSeq(derCtx(704, rot))
+	if appIDInSoftware {
+		// Реальный телефон: [709] в softwareEnforced, [704] — в teeEnforced.
+		return derSeq(
+			derInt(4),                                 // attestationVersion
+			derEnum(secLevel),                         // attestationSecurityLevel
+			derInt(100),                               // keyMintVersion
+			derEnum(secLevel),                         // keyMintSecurityLevel
+			derOctet(challenge),                       // challenge
+			derOctet([]byte{}),                        // uniqueId
+			derSeq(derCtx(709, derOctet(appIDInner))), // softwareEnforced
+			teeList,                                   // teeEnforced
+		)
+	}
+	teeList = derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner)))
+	return derSeq(
 		derInt(4),           // attestationVersion
 		derEnum(secLevel),   // attestationSecurityLevel
 		derInt(100),         // keyMintVersion
@@ -123,7 +153,6 @@ func buildKeyDescription(challenge []byte, secLevel int64, bootState int64, lock
 		derSeq(),            // softwareEnforced
 		teeList,             // teeEnforced
 	)
-	return kd // extension value = сам SEQUENCE KeyDescription
 }
 
 // chainFixture — тестовая цепочка root → intermediate → leaf с расширением.
@@ -136,6 +165,12 @@ type chainFixture struct {
 }
 
 func makeChain(t *testing.T, challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte) *chainFixture {
+	return makeChainExt(t, challenge, secLevel, bootState, locked, pkg, apkDigest, false)
+}
+
+// makeChainExt — makeChain с выбором размещения [709]
+// (appIDInSoftware=true — layout реального телефона, см. buildKeyDescriptionLoc).
+func makeChainExt(t *testing.T, challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte, appIDInSoftware bool) *chainFixture {
 	t.Helper()
 	now := time.Now()
 	// Корень.
@@ -183,7 +218,7 @@ func makeChain(t *testing.T, challenge []byte, secLevel int64, bootState int64, 
 	}
 	leafTpl.ExtraExtensions = []pkix.Extension{{
 		Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 1, 17},
-		Value: buildKeyDescription(challenge, secLevel, bootState, locked, pkg, apkDigest),
+		Value: buildKeyDescriptionLoc(challenge, secLevel, bootState, locked, pkg, apkDigest, appIDInSoftware),
 	}}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, intCert, &leafKey.PublicKey, intKey)
 	if err != nil {
@@ -344,6 +379,55 @@ func TestStrongBoxLevel(t *testing.T) {
 	}
 	if res.SecurityLevel != 2 {
 		t.Fatalf("security level: %d", res.SecurityLevel)
+	}
+}
+
+// ── Полевой баг CI #96: [709] attestationApplicationId на реальных
+// устройствах живёт в softwareEnforced — раньше искали только в
+// teeEnforced, kd.Packages на живом телефоне был пуст → 403
+// apk_package_mismatch. ──
+
+func TestVerifyPackageSoftwareEnforced(t *testing.T) {
+	// Layout настоящего телефона: [709] в softwareEnforced, [704] — в tee.
+	f := makeChainExt(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA), true)
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if err != nil {
+		t.Fatalf("пакет из softwareEnforced (реальный телефон) должен приниматься: %v", err)
+	}
+	if len(res.Packages) != 1 || res.Packages[0] != DefaultPackage {
+		t.Fatalf("packages: %v", res.Packages)
+	}
+}
+
+func TestVerifyPackageAllowlist(t *testing.T) {
+	// APK_PACKAGE — allowlist через запятую: совпадение с любым элементом
+	// («терпим к обоим» значениям).
+	f := makeChainExt(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA), true)
+	cfg := Config{
+		APKCertSHA256: make32hex(0xAA),
+		PackageNames:  []string{"app.kavery.shards", DefaultPackage},
+		TestRootPEM:   f.RootPEM,
+	}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err != nil {
+		t.Fatalf("второй элемент allowlist должен проходить: %v", err)
+	}
+}
+
+func TestVerifyPackageMismatchMessage(t *testing.T) {
+	// Текст ошибки называет ожидаемый И фактический пакеты — диагноз по
+	// сообщению на экране телефона без серверных логов.
+	f := makeChainExt(t, []byte("c"), 1, 0, true, "com.fake.app", make32(0xAA), true)
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	_, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if !errors.Is(err, ErrPackageMismatch) {
+		t.Fatalf("ожидаем ErrPackageMismatch, получили: %v", err)
+	}
+	if !strings.Contains(err.Error(), "com.fake.app") || !strings.Contains(err.Error(), DefaultPackage) {
+		t.Fatalf("в ошибке должны быть фактический и ожидаемый пакеты: %v", err)
 	}
 }
 

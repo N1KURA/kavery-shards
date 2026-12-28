@@ -92,7 +92,7 @@ func NewCA() *CA {
 func (ca *CA) Config(requireVerifiedBoot bool) tee.Config {
 	return tee.Config{
 		APKCertSHA256:       TestAPKCertSHA256,
-		PackageName:         TestPackage,
+		PackageNames:        []string{TestPackage},
 		RequireVerifiedBoot: requireVerifiedBoot,
 		TestRootPEM:         ca.RootPEM,
 	}
@@ -259,7 +259,14 @@ func buildKeyDescription(o Options) []byte {
 		derSet(derSeq(derUTF8(o.Package), derInt(1))),
 		derSet(derOctet(o.APKDigest)),
 	)
-	teeList := derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner)))
+	// Layout РЕАЛЬНЫХ устройств (полевой баг CI #96): [709]
+	// attestationApplicationId — в softwareEnforced (имя пакета и дайджесты
+	// подписи APK передаёт Keystore в userspace, TEE лишь записывает blobs),
+	// [704] RootOfTrust — в teeEnforced. Раньше фикстура клала [709] в
+	// teeEnforced — парсер тестировался не против того, что присылает живой
+	// телефон, и в поле все аттестации падали с apk_package_mismatch.
+	software := derSeq(derCtx(709, derOctet(appIDInner)))
+	teeList := derSeq(derCtx(704, rot))
 	return derSeq(
 		derInt(4),                // attestationVersion
 		derEnum(o.SecurityLevel), // attestationSecurityLevel
@@ -267,7 +274,7 @@ func buildKeyDescription(o Options) []byte {
 		derEnum(o.SecurityLevel), // keyMintSecurityLevel
 		derOctet(o.Challenge),    // challenge
 		derOctet([]byte{}),       // uniqueId
-		derSeq(),                 // softwareEnforced
+		software,                 // softwareEnforced
 		teeList,                  // teeEnforced
 	)
 }

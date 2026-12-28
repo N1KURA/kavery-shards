@@ -92,7 +92,7 @@ func main() {
 	// ── Верификатор TEE-аттестации Android (ТЗ п.2) ──
 	teeCfg := tee.Config{
 		APKCertSHA256:       cfg.apkCertSHA256,
-		PackageName:         cfg.apkPackage,
+		PackageNames:        splitCommaList(cfg.apkPackage, tee.DefaultPackage),
 		RequireVerifiedBoot: cfg.requireVerifiedBoot,
 		TestRootPEM:         cfg.testRootPEM,
 	}
@@ -101,6 +101,10 @@ func main() {
 	} else {
 		log.Printf("[shards] APK_CERT_SHA256: %s… (REQUIRE_VERIFIED_BOOT=%v)", cfg.apkCertSHA256[:min(8, len(cfg.apkCertSHA256))], cfg.requireVerifiedBoot)
 	}
+	// Пакеты аттестации — в лог: сверка shards.env с applicationId APK
+	// без чтения env вручную (полевой баг CI #96: apk_package_mismatch).
+	log.Printf("[shards] APK_PACKAGE: %s (allowlist пакетов TEE-аттестации; APK_PACKAGE через запятую)",
+		strings.Join(teeCfg.PackageNames, ", "))
 	if cfg.testRootPEM != nil {
 		log.Printf("[shards] ВНИМАНИЕ: ATTEST_TEST_ROOT_PEM задан — тестовый корень активен. В ПРОДЕ ЭТОГО БЫТЬ НЕ ДОЛЖНО")
 	}
@@ -154,7 +158,7 @@ func main() {
 
 	// Play Integrity (ТЗ п.2.4): опционально, только если заданы GCP-ключи.
 	if cfg.playIntegrityProjectID != "" && cfg.playIntegritySAJSON != "" {
-		pi, err := playintegrity.New(cfg.playIntegrityProjectID, cfg.playIntegritySAJSON, cfg.apkPackage)
+		pi, err := playintegrity.New(cfg.playIntegrityProjectID, cfg.playIntegritySAJSON, teeCfg.PackageNames[0])
 		if err != nil {
 			log.Printf("[shards] ВНИМАНИЕ: Play Integrity не включён: %v", err)
 		} else {
@@ -257,7 +261,7 @@ type config struct {
 
 	// Античит (ТЗ п.2/п.12.2): TEE-аттестация, challenge, Play Integrity.
 	apkCertSHA256          string
-	apkPackage             string
+	apkPackage             string // ожидаемые пакеты через запятую (env APK_PACKAGE)
 	requireVerifiedBoot    bool
 	challengeTTL           time.Duration
 	testRootPEM            []byte
@@ -383,6 +387,22 @@ func atofDefault(s string, def float64) float64 {
 	return v
 }
 
+// splitCommaList — «a, b,,c» → [a b c]; пустой результат → fallback.
+// APK_PACKAGE допускает несколько ожидаемых пакетов через запятую
+// (allowlist аттестации — совпадение с любым).
+func splitCommaList(s, fallback string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{fallback}
+	}
+	return out
+}
+
 // loadServerKey — SERVER_KEY_HEX (32 байта hex) или эфемерный ключ.
 func loadServerKey(hexKey string) (*kaverytx.Key, error) {
 	if hexKey == "" {
@@ -408,9 +428,9 @@ func loadServerKey(hexKey string) (*kaverytx.Key, error) {
 }
 
 func nodeNames(nodes []chainclient.NodeConfig) string {
-	names := make([]string, len(nodes))
-	for i, n := range nodes {
-		names[i] = n.Name + "=" + n.URL
+	names := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		names = append(names, n.Name+"="+n.URL)
 	}
 	return strings.Join(names, ", ")
 }
