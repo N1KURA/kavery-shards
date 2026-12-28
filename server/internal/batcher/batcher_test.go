@@ -15,10 +15,12 @@ import (
 	"shards/internal/attestation"
 	"shards/internal/cache"
 	"shards/internal/chainclient"
+	"shards/internal/challenge"
 	"shards/internal/kaverytx"
 	"shards/internal/model"
 	"shards/internal/spawn"
 	"shards/internal/store/mem"
+	"shards/internal/testtee"
 )
 
 // mockPublisher — фиксирует batch:included (ТЗ 3.6).
@@ -114,22 +116,41 @@ func seedAttestations(t *testing.T, st *mem.Store, n int) {
 	t.Helper()
 	center := model.GeoPoint{Lat: 55.75, Lng: 37.61}
 	osm := &testOSM{center: center}
-	spawner := spawn.NewService(st, cache.NewMem(), osm, st.Zones, testUUID, 1_000_000, 3.0)
-	attSvc := attestation.NewService(st, cache.NewMem(), attestation.DeviceVerifier(basicVerifier{}), nil, testUUID)
-	if err := st.CreateUser(&model.User{ID: "player-batch", DeviceID: "dev-batch"}); err != nil {
+	cc := cache.NewMem()
+	spawner := spawn.NewService(st, cc, osm, st.Zones, testUUID, 1_000_000, 3.0)
+	ca := testtee.NewCA()
+	chSvc := challenge.NewService(challenge.NewMemStore(), testUUID)
+	attSvc := attestation.NewService(st, cc, chSvc, ca.Config(true), nil, testUUID)
+	if err := st.CreateUser(&model.User{ID: "player-batch", DeviceID: "dev-batch", Flags: []string{}}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < n; i++ {
-		sp, err := spawner.Create("player-batch", center, time.Now().Add(time.Duration(i)*time.Second))
+		// Cooldown 120 с: спавны разнесены по времени (ТЗ античит п.4.3).
+		now := time.Now().Add(time.Duration(i) * 121 * time.Second)
+		sp, err := spawner.Create("player-batch", center, now)
 		if err != nil {
 			t.Fatalf("спавн %d: %v", i, err)
 		}
+		// challenge → TEE-цепочка → полная трасса → подача.
+		_, ch, err := chSvc.IssueOut(challenge.KindAttestation, "player-batch", sp.ID, "")
+		if err != nil {
+			t.Fatalf("challenge %d: %v", i, err)
+		}
+		chBytes, _ := hex.DecodeString(ch.ChallengeHex)
+		chain := ca.Issue(testtee.Options{Challenge: chBytes})
+		trace := testtee.Walk(sp.Point, 32, 1.5)
+		traceHash := testtee.WalkTraceHash(trace)
+		// Симуляция реальной ходьбы между осколками (анти-телепорт).
+		cc.RememberLocation("player-batch", model.GeoPoint{Lat: trace[0].Lat, Lng: trace[0].Lng}, time.Now().Add(-10*time.Minute))
+		proof := chain.Proof(ch.ChallengeID, ch.ChallengeHex, sp.ID+"|"+traceHash)
+		last := trace[len(trace)-1]
 		req := attestation.Request{
 			SpawnID: sp.ID, Timestamp: sp.CreatedAt.Add(3 * time.Second).UnixMilli(),
-			Point: sp.Point, DeviceAttestation: strings.Repeat("a", 32),
-			SensorTrace: traceTo(sp.Point),
+			Point:       model.GeoPoint{Lat: last.Lat, Lng: last.Lng},
+			ChallengeID: ch.ChallengeID, DeviceAtt: &proof,
+			SensorTrace: trace, TraceHash: traceHash,
 		}
-		if _, err := attSvc.Submit("player-batch", req, "ip", 1); err != nil {
+		if _, err := attSvc.Submit("player-batch", req, "ip"); err != nil {
 			t.Fatalf("аттестация %d: %v", i, err)
 		}
 	}
@@ -157,16 +178,8 @@ func testUUID() string {
 }
 
 func traceTo(to model.GeoPoint) []model.SensorSample {
-	var out []model.SensorSample
-	start := model.GeoPoint{Lat: to.Lat - 0.00008, Lng: to.Lng}
-	for i := 0; i < 6; i++ {
-		k := float64(i) / 5
-		out = append(out, model.SensorSample{
-			T: float64(i), Lat: start.Lat + (to.Lat-start.Lat)*k, Lng: start.Lng + (to.Lng-start.Lng)*k,
-			AccM: 9.8, GyroM: 0.02, MagM: 48.0, Heading: 5.0 + float64(i)*2.0,
-		})
-	}
-	return out
+	// Валидная пешеходная трасса к осколку (используется старыми тестами).
+	return testtee.Walk(to, 32, 1.5)
 }
 
 func TestBatcherFullCycle(t *testing.T) {

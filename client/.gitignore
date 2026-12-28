@@ -28,6 +28,9 @@ migrate_working_dir/
 **/ios/Flutter/.last_build_id
 .dart_tool/
 .flutter-plugins-dependencies
+.flutter-plugins
+pubspec.lock
+android/pilot.p12
 .pub-cache/
 .pub/
 /build/

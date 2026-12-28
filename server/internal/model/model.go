@@ -105,8 +105,8 @@ type Attestation struct {
 	ChallengeID       string         `json:"challenge_id,omitempty"`  // attestation-challenge (одноразовый, user+spawn)
 	TraceHash         string         `json:"trace_hash,omitempty"`    // SHA256(canonical_json(sensor_trace))
 	DeviceKeyFP       string         `json:"device_key_fp,omitempty"` // SHA256(pubkey) TEE-ключа
-	Verified          bool           `json:"verified"`               // все проверки пройдены
-	MockDetected      bool           `json:"mock_detected"`          // признак mock-локации
+	Verified          bool           `json:"verified"`                // все проверки пройдены
+	MockDetected      bool           `json:"mock_detected"`           // признак mock-локации
 	IP                string         `json:"-"`
 	CreatedAt         time.Time      `json:"created_at"`
 }

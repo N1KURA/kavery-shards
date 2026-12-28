@@ -1,23 +1,41 @@
 package app.kavery.shards.kavery_shards
 
+import android.app.AppOpsManager
+import android.content.Context
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.location.LocationManager
+import android.os.Build
+import android.os.Process
+import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.view.Surface
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 
-// MainActivity + два канала для радара (ТЗ «Компас: fused orientation /
-// rotation vector с tilt-компенсацией, проверка accuracy»):
-//   MethodChannel «kavery/display» — поворот дисплея (Surface.ROTATION_* →
-//     0..3) для пересчёта «вперёд экрана» в portrait/landscape;
-//   EventChannel «kavery/orientation» — поток TYPE_ROTATION_VECTOR (фьюзд
-//     сенсор Android: tilt-компенсация внутри, не сырой магнитометр):
-//     {x, y, z, w, accuracy} — кватернион поворота + accuracy сенсора
-//     (SENSOR_STATUS_*: 0 UNRELIABLE, 1 LOW, 2 MEDIUM, 3 HIGH).
+// MainActivity + каналы для радара и античита:
+//   MethodChannel «kavery/display» — поворот дисплея (Surface.ROTATION_* → 0..3);
+//   EventChannel «kavery/orientation» — поток TYPE_ROTATION_VECTOR (фьюзд сенсор);
+//   MethodChannel «kavery/integrity» — античит (ТЗ «закрыть читерство» п.3/п.10):
+//     • checkMockLocation — признаки подмены геолокации (isMock/isFromMockProvider,
+//       Settings.Secure.ALLOW_MOCK_LOCATION, AppOpsManager OPSTR_MOCK_LOCATION);
+//     • generateKeyAttestation — новый EC P-256 ключ в AndroidKeyStore с
+//       setAttestationChallenge(challenge), подпись SHA256(challenge_hex|payload)
+//       приватным ключом, возврат цепочки X.509 (лист → корень, base64 DER);
+//       ошибка, если Keystore/StrongBox недоступен или устройство — эмулятор;
+//     • sensorsAvailable — наличие accelerometer/gyroscope/magnetometer.
 // Никаких новых зависимостей: только framework-API, сборка без NDK.
 class MainActivity : FlutterActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
@@ -32,6 +50,23 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         MethodChannel(messenger, "kavery/display").setMethodCallHandler { call, result ->
             when (call.method) {
                 "rotation" -> result.success(displayRotationCode())
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(messenger, "kavery/integrity").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "checkMockLocation" -> result.success(checkMockLocation())
+                "generateKeyAttestation" -> {
+                    val challengeHex = call.argument<String>("challengeHex") ?: ""
+                    val payloadHashHex = call.argument<String>("payloadHashHex") ?: ""
+                    try {
+                        result.success(generateKeyAttestation(challengeHex, payloadHashHex))
+                    } catch (e: Exception) {
+                        result.error("keystore_error", e.message ?: "KeyStore/TEE недоступен", null)
+                    }
+                }
+                "sensorsAvailable" -> result.success(sensorsAvailable())
                 else -> result.notImplemented()
             }
         }
@@ -66,6 +101,125 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         Surface.ROTATION_180 -> 2
         Surface.ROTATION_270 -> 3
         else -> 0
+    }
+
+    // ── Античит: mock location (ТЗ п.3.1) ──
+    private fun checkMockLocation(): Map<String, Any> {
+        val sources = mutableListOf<String>()
+        var mock = false
+        // 1) последняя локация всех провайдеров: isMock (API 31+) / isFromMockProvider.
+        try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            for (provider in lm.allProviders) {
+                val loc = try { lm.getLastKnownLocation(provider) } catch (_: SecurityException) { null } ?: continue
+                val isMock = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) loc.isMock else loc.isFromMockProvider
+                if (isMock) {
+                    mock = true
+                    sources.add("location:$provider")
+                }
+            }
+        } catch (_: Exception) { /* радар живёт без этого признака */ }
+        // 2) Settings.Secure.ALLOW_MOCK_LOCATION (до API 23; на новых — всегда 0).
+        try {
+            if (Settings.Secure.getInt(contentResolver, Settings.Secure.ALLOW_MOCK_LOCATION, 0) == 1) {
+                mock = true
+                sources.add("settings:allow_mock_location")
+            }
+        } catch (_: Exception) { }
+        // 3) AppOpsManager.OPSTR_MOCK_LOCATION — кто «мокает» локацию сейчас.
+        try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val mode = appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_MOCK_LOCATION,
+                Process.myUid(),
+                packageName
+            )
+            if (mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_ERRORED) {
+                mock = true
+                sources.add("appops:mock_location")
+            }
+        } catch (_: Exception) { }
+        return mapOf("mock" to mock, "sources" to sources)
+    }
+
+    // ── Античит: TEE-аттестация ключа (ТЗ п.2.1) ──
+    private fun generateKeyAttestation(challengeHex: String, payloadHashHex: String): Map<String, Any> {
+        if (challengeHex.isEmpty()) {
+            throw IllegalArgumentException("пустой challenge")
+        }
+        if (isEmulator()) {
+            throw IllegalStateException("эмулятор не поддерживается: требуется реальное устройство с TEE")
+        }
+        val challengeBytes = hexToBytes(challengeHex)
+        val alias = "kavery-attest-${System.nanoTime()}"
+
+        val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
+        )
+            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setAttestationChallenge(challengeBytes)
+            .setUserAuthenticationRequired(false)
+            .build()
+        kpg.initialize(spec)
+        kpg.generateKeyPair()
+
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val certs = ks.getCertificateChain(alias)
+            ?: throw IllegalStateException("аттестационная цепочка пуста (TEE недоступен)")
+        val certChain = certs.map { Base64.encodeToString(it.encoded, Base64.NO_WRAP) }
+
+        // Подпись SHA256(challenge_hex || "|" || payload_hash_hex) приватным
+        // TEE-ключом — сервер проверяет её листовым сертификатом цепочки.
+        val message = "$challengeHex|$payloadHashHex"
+        val digest = MessageDigest.getInstance("SHA-256").digest(message.toByteArray(Charsets.US_ASCII))
+        val sig = Signature.getInstance("SHA256withECDSA")
+        sig.initSign(ks.getKey(alias, null) as PrivateKey)
+        sig.update(digest)
+        val signature = sig.sign()
+
+        // Одноразовый ключ: сразу удаляем — приватный материал не живёт дольше подачи.
+        ks.deleteEntry(alias)
+
+        return mapOf(
+            "certChain" to certChain,
+            "signatureBase64" to Base64.encodeToString(signature, Base64.NO_WRAP)
+        )
+    }
+
+    // ── Античит: датчики (ТЗ п.3.1) ──
+    private fun sensorsAvailable(): Boolean {
+        val sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val acc = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
+        val gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
+        val mag = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) != null
+        return acc && gyro && mag
+    }
+
+    private fun isEmulator(): Boolean {
+        val fp = Build.FINGERPRINT.lowercase()
+        val model = Build.MODEL.lowercase()
+        val product = Build.PRODUCT.lowercase()
+        return fp.contains("generic") || fp.contains("emulator") ||
+            model.contains("emulator") || model.contains("sdk") ||
+            model.contains("android sdk built for") || product.contains("sdk") ||
+            product.contains("emulator") || Build.HARDWARE.lowercase().contains("goldfish") ||
+            Build.HARDWARE.lowercase().contains("ranchu")
+    }
+
+    private fun hexToBytes(hexStr: String): ByteArray {
+        val s = hexStr.trimStart('0', 'x').lowercase()
+        require(s.length % 2 == 0) { "challenge_hex: нечётная длина" }
+        val out = ByteArray(s.length / 2)
+        for (i in out.indices) {
+            val hi = Character.digit(s[i * 2], 16)
+            val lo = Character.digit(s[i * 2 + 1], 16)
+            require(hi >= 0 && lo >= 0) { "challenge_hex: не hex" }
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
     }
 
     override fun onSensorChanged(event: SensorEvent?) {

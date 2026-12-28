@@ -5,8 +5,8 @@ package live
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,10 +14,12 @@ import (
 	"shards/internal/batcher"
 	"shards/internal/cache"
 	"shards/internal/chainclient"
+	"shards/internal/challenge"
 	"shards/internal/kaverytx"
 	"shards/internal/model"
 	"shards/internal/spawn"
 	"shards/internal/store/mem"
+	"shards/internal/testtee"
 )
 
 type liveOSM struct{ center model.GeoPoint }
@@ -61,30 +63,41 @@ func TestLiveBatchFixation(t *testing.T) {
 
 	// Три аттестации в mem-хранилище (полный спавн → подача).
 	st := mem.New()
+	cc := cache.NewMem()
 	center := model.GeoPoint{Lat: 55.75, Lng: 37.61}
-	spawner := spawn.NewService(st, cache.NewMem(), &liveOSM{center: center}, st.Zones, testUUID, 1_000_000, 3.0)
-	attSvc := attestation.NewService(st, cache.NewMem(),
-		attestation.DeviceVerifier(basicVerifier{}), nil, testUUID)
-	if err := st.CreateUser(&model.User{ID: "player-live", DeviceID: "dev-live"}); err != nil {
+	spawner := spawn.NewService(st, cc, &liveOSM{center: center}, st.Zones, testUUID, 1_000_000, 3.0)
+	ca := testtee.NewCA()
+	chSvc := challenge.NewService(challenge.NewMemStore(), testUUID)
+	attSvc := attestation.NewService(st, cc, chSvc, ca.Config(true), nil, testUUID)
+	if err := st.CreateUser(&model.User{ID: "player-live", DeviceID: "dev-live", Flags: []string{}}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		sp, err := spawner.Create("player-live", center, time.Now().Add(time.Duration(i)*time.Second))
+		// Cooldown 120 с: спавны разнесены по времени (ТЗ античит п.4.3).
+		now := time.Now().Add(time.Duration(i) * 121 * time.Second)
+		sp, err := spawner.Create("player-live", center, now)
 		if err != nil {
 			t.Fatalf("спавн %d: %v", i, err)
 		}
-		trace := make([]model.SensorSample, 6)
-		for j := 0; j < 6; j++ {
-			trace[j] = model.SensorSample{
-				T: float64(j), Lat: sp.Point.Lat, Lng: sp.Point.Lng,
-				AccM: 9.8, GyroM: 0.02, MagM: 48.0, Heading: 5.0 + float64(j)*2.0,
-			}
+		_, ch, err := chSvc.IssueOut(challenge.KindAttestation, "player-live", sp.ID, "")
+		if err != nil {
+			t.Fatalf("challenge %d: %v", i, err)
 		}
+		chBytes, _ := hex.DecodeString(ch.ChallengeHex)
+		chain := ca.Issue(testtee.Options{Challenge: chBytes})
+		trace := testtee.Walk(sp.Point, 32, 1.5)
+		traceHash := testtee.WalkTraceHash(trace)
+		// Симуляция реальной ходьбы между осколками (анти-телепорт).
+		cc.RememberLocation("player-live", model.GeoPoint{Lat: trace[0].Lat, Lng: trace[0].Lng}, time.Now().Add(-10*time.Minute))
+		proof := chain.Proof(ch.ChallengeID, ch.ChallengeHex, sp.ID+"|"+traceHash)
+		last := trace[len(trace)-1]
 		req := attestation.Request{
 			SpawnID: sp.ID, Timestamp: sp.CreatedAt.Add(3 * time.Second).UnixMilli(),
-			Point: sp.Point, DeviceAttestation: strings.Repeat("a", 32), SensorTrace: trace,
+			Point:       model.GeoPoint{Lat: last.Lat, Lng: last.Lng},
+			ChallengeID: ch.ChallengeID, DeviceAtt: &proof,
+			SensorTrace: trace, TraceHash: traceHash,
 		}
-		if _, err := attSvc.Submit("player-live", req, "ip", 1); err != nil {
+		if _, err := attSvc.Submit("player-live", req, "ip"); err != nil {
 			t.Fatalf("аттестация %d: %v", i, err)
 		}
 	}
@@ -112,10 +125,6 @@ func TestLiveBatchFixation(t *testing.T) {
 	}
 	t.Logf("подтверждение узла: block=%d confirmations=%d", stt.BlockHeight, stt.Confirmations)
 }
-
-type basicVerifier struct{}
-
-func (basicVerifier) Verify(token string) error { return nil }
 
 func hexDecode32(s string) ([]byte, error) {
 	out := make([]byte, 32)

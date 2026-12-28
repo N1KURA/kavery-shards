@@ -9,6 +9,9 @@ import (
 	"shards/internal/model"
 )
 
+// FlagsToShadowBan — порог теневого бана (ТЗ п.7): ≥3 флагов →
+// shadowban=true. Счётчик attempt_flags растёт только на malicious-причины.
+
 // OnBan — хук при переходе в теневой бан (main.go: заморозка выплат
 // queued/pending_address → failed, ТЗ п.6.3).
 type OnBan func(userID string)

@@ -1,0 +1,358 @@
+package tee
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"math/big"
+	"testing"
+	"time"
+)
+
+// ── DER-строители для синтетических KeyDescription ──
+
+func derLen(n int) []byte {
+	if n < 0x80 {
+		return []byte{byte(n)}
+	}
+	var b []byte
+	for v := n; v > 0; v >>= 8 {
+		b = append([]byte{byte(v)}, b...)
+	}
+	return append([]byte{byte(0x80 | len(b))}, b...)
+}
+
+func derTLV(tag byte, content []byte, tagNum ...uint64) []byte {
+	hdr := []byte{tag}
+	if len(tagNum) > 0 && tagNum[0] > 30 {
+		hdr[0] = tag&0xE0 | 0x1F // сохранить биты класса, номер тега — продолжением
+		v := tagNum[0]
+		var tb []byte
+		for v > 0 {
+			tb = append([]byte{byte(v & 0x7F)}, tb...)
+			v >>= 7
+		}
+		for i := range tb {
+			if i < len(tb)-1 {
+				tb[i] |= 0x80
+			}
+		}
+		hdr = append(hdr, tb...)
+	}
+	return append(append(hdr, derLen(len(content))...), content...)
+}
+
+func derSeq(items ...[]byte) []byte {
+	return derTLV(0x30, concat(items...))
+}
+
+func derSet(items ...[]byte) []byte {
+	return derTLV(0x31, concat(items...))
+}
+
+func derInt(v int64) []byte {
+	if v == 0 {
+		return derTLV(0x02, []byte{0})
+	}
+	var b []byte
+	neg := v < 0
+	abs := v
+	if neg {
+		abs = -v
+	}
+	for abs > 0 {
+		b = append([]byte{byte(abs)}, b...)
+		abs >>= 8
+	}
+	if !neg && b[0]&0x80 != 0 {
+		b = append([]byte{0}, b...)
+	}
+	return derTLV(0x02, b)
+}
+
+func derEnum(v int64) []byte {
+	b := derInt(v)[2:] // содержимое INTEGER
+	return derTLV(0x0A, b)
+}
+
+func derOctet(b []byte) []byte { return derTLV(0x04, b) }
+func derBool(v bool) []byte {
+	x := byte(0)
+	if v {
+		x = 0xFF
+	}
+	return derTLV(0x01, []byte{x})
+}
+func derUTF8(s string) []byte { return derTLV(0x0C, []byte(s)) }
+
+// derCtx — EXPLICIT контекстный тег [n] (constructed, высокий номер ок).
+func derCtx(n uint64, content []byte) []byte {
+	return derTLV(0xA0, content, n)
+}
+
+func concat(items ...[]byte) []byte {
+	var out []byte
+	for _, it := range items {
+		out = append(out, it...)
+	}
+	return out
+}
+
+// buildKeyDescription — DER KeyDescription по параметрам сценария.
+func buildKeyDescription(challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte) []byte {
+	rot := derSeq(derOctet([]byte("vbkey-test")), derBool(locked), derEnum(bootState), derOctet([]byte("vbhash")))
+	appIDInner := derSeq(
+		derSet(derSeq(derUTF8(pkg), derInt(1))),
+		derSet(derOctet(apkDigest)),
+	)
+	teeList := derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner)))
+	kd := derSeq(
+		derInt(4),           // attestationVersion
+		derEnum(secLevel),   // attestationSecurityLevel
+		derInt(100),         // keyMintVersion
+		derEnum(secLevel),   // keyMintSecurityLevel
+		derOctet(challenge), // challenge
+		derOctet([]byte{}),  // uniqueId
+		derSeq(),            // softwareEnforced
+		teeList,             // teeEnforced
+	)
+	return kd // extension value = сам SEQUENCE KeyDescription
+}
+
+// chainFixture — тестовая цепочка root → intermediate → leaf с расширением.
+type chainFixture struct {
+	Root     *x509.Certificate
+	RootPEM  []byte
+	LeafKey  *ecdsa.PrivateKey
+	Leaf     *x509.Certificate
+	ChainB64 []string // base64 DER, лист → корень
+}
+
+func makeChain(t *testing.T, challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte) *chainFixture {
+	t.Helper()
+	now := time.Now()
+	// Корень.
+	rootKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	rootTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test Attestation Root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTpl, rootTpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("root: %v", err)
+	}
+	rootCert, _ := x509.ParseCertificate(rootDER)
+
+	// Промежуточный.
+	intKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	intTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Test Attestation Intermediate"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	intDER, err := x509.CreateCertificate(rand.Reader, intTpl, rootCert, &intKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("intermediate: %v", err)
+	}
+	intCert, _ := x509.ParseCertificate(intDER)
+
+	// Лист с расширением аттестации.
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "Android Keystore Key"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	leafTpl.ExtraExtensions = []pkix.Extension{{
+		Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 1, 17},
+		Value: buildKeyDescription(challenge, secLevel, bootState, locked, pkg, apkDigest),
+	}}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, intCert, &leafKey.PublicKey, intKey)
+	if err != nil {
+		t.Fatalf("leaf: %v", err)
+	}
+	leafCert, _ := x509.ParseCertificate(leafDER)
+
+	rootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})
+	return &chainFixture{
+		Root:    rootCert,
+		RootPEM: rootPEM,
+		LeafKey: leafKey,
+		Leaf:    leafCert,
+		ChainB64: []string{
+			encodeB64(leafDER), encodeB64(intDER), encodeB64(rootDER),
+		},
+	}
+}
+
+func encodeB64(der []byte) string { return base64.StdEncoding.EncodeToString(der) }
+
+// signChallenge — подпись сообщения ECDSA/SHA-256 листовым ключом (base64 DER).
+func signChallenge(f *chainFixture, message []byte) string {
+	digest := sha256.Sum256(message)
+	sig, err := ecdsa.SignASN1(rand.Reader, f.LeafKey, digest[:])
+	if err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// ── Тесты ──
+
+func TestGoogleRootsParse(t *testing.T) {
+	pool, err := Config{}.roots()
+	if err != nil {
+		t.Fatalf("вшитые корни Google не распознаны: %v", err)
+	}
+	certs, err := ParseTestRoot([]byte(googleRootRSAPem))
+	if err != nil || len(certs) == 0 {
+		t.Fatalf("RSA-корень Google: %v", err)
+	}
+	if _, err := ParseTestRoot([]byte(googleRootECPem)); err != nil {
+		t.Fatalf("EC-корень Google: %v", err)
+	}
+	_ = pool
+}
+
+func TestVerifyPositive(t *testing.T) {
+	f := makeChain(t, []byte("challenge-1"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{
+		APKCertSHA256:       make32hex(0xAA),
+		RequireVerifiedBoot: true,
+		TestRootPEM:         f.RootPEM,
+	}
+	chHex := hex.EncodeToString([]byte("challenge-1"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if err != nil {
+		t.Fatalf("положительный сценарий должен пройти: %v", err)
+	}
+	if res.SecurityLevel != 1 {
+		t.Fatalf("security level: %d", res.SecurityLevel)
+	}
+	if len(res.KeyFingerprint) != 64 {
+		t.Fatalf("device_key_fp: %s", res.KeyFingerprint)
+	}
+	if res.Packages[0] != DefaultPackage {
+		t.Fatalf("package: %v", res.Packages)
+	}
+}
+
+func TestVerifyChallengeMismatch(t *testing.T) {
+	f := makeChain(t, []byte("challenge-1"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("challenge-1"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), hex.EncodeToString([]byte("other")), ""); err == nil {
+		t.Fatal("чужой challenge должен отклоняться (ErrChallenge)")
+	}
+}
+
+func TestVerifySoftwareLevel(t *testing.T) {
+	f := makeChain(t, []byte("c"), 0, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err != ErrTEERequired {
+		t.Fatalf("Software-уровень → tee_required, получили: %v", err)
+	}
+}
+
+func TestVerifyBootUnverified(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 2, false, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM, RequireVerifiedBoot: true}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err == nil {
+		t.Fatal("SelfSigned/Unverified boot должен отклоняться")
+	}
+	// REQUIRE_VERIFIED_BOOT=false (отладка через env) — проходит по boot.
+	cfg2 := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM, RequireVerifiedBoot: false}
+	if _, err := cfg2.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err != nil {
+		t.Fatalf("REQUIRE_VERIFIED_BOOT=false: %v", err)
+	}
+}
+
+func TestVerifyApkCertMismatch(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xBB))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err == nil {
+		t.Fatal("чужой digest APK должен отклоняться (apk_cert_mismatch)")
+	}
+	// Fail-closed: APK_CERT_SHA256 не задан.
+	cfg2 := Config{TestRootPEM: f.RootPEM}
+	if _, err := cfg2.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err == nil {
+		t.Fatal("без APK_CERT_SHA256 аттестация обязана отклоняться")
+	}
+}
+
+func TestVerifyPackageMismatch(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 0, true, "com.fake.app", make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err == nil {
+		t.Fatal("чужой пакет должен отклоняться")
+	}
+}
+
+func TestVerifySignatureInvalid(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	other := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(other, []byte(chHex+"|")), chHex, ""); err == nil {
+		t.Fatal("подпись чужим ключом должна отклоняться")
+	}
+	// Подпись над другим payload — тоже отказ.
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|otherpayload")), chHex, ""); err == nil {
+		t.Fatal("подпись над другим payload должна отклоняться")
+	}
+}
+
+func TestVerifyRootUnknown(t *testing.T) {
+	// Цепочка без тестового корня в пуле (TestRootPEM не задан) — отказ.
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA)}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, ""); err == nil {
+		t.Fatal("цепочка без доверенного корня должна отклоняться")
+	}
+}
+
+func TestStrongBoxLevel(t *testing.T) {
+	f := makeChain(t, []byte("c"), 2, 0, true, DefaultPackage, make32(0x11))
+	cfg := Config{APKCertSHA256: make32hex(0x11), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|spawn|tracehash")), chHex, "spawn|tracehash")
+	if err != nil {
+		t.Fatalf("StrongBox: %v", err)
+	}
+	if res.SecurityLevel != 2 {
+		t.Fatalf("security level: %d", res.SecurityLevel)
+	}
+}
+
+func make32(seed byte) []byte {
+	b := make([]byte, 32)
+	for i := range b {
+		b[i] = seed ^ byte(i)
+	}
+	return b
+}
+
+func make32hex(seed byte) string { return hex.EncodeToString(make32(seed)) }

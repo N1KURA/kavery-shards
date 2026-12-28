@@ -1,21 +1,19 @@
-// API-клиент MVP-1 (ТЗ v1.1, раздел 6). Все вызовы /api/v1/*.
+// API-клиент MVP-1 + античит-контур (ТЗ v1.1 раздел 6, ТЗ «закрыть
+// читерство» п.2/п.9). Все вызовы /api/v1/*.
 //
-// Auth/401 (финальный список п.3, п.4):
-//   • ensureSession() — регистрация device_id при старте ДО любых запросов
-//     (/me, /spawns/scan, /spawns/nearby, /attestations);
+// Auth/401:
+//   • ensureSession() — TEE-регистрация device_id при старте ДО любых
+//     запросов: /device/challenge → ключ AndroidKeyStore → /auth/register.
+//     Без валидной TEE-аттестации регистрации НЕТ (сервер отвечает
+//     403 device_attestation_required, клиент не шлёт фоллбеков);
 //   • device_id и access_token хранятся в SharedPreferences (+ память),
-//     TokenStore; flutter_secure_storage убран — на Android из-за него
-//     терялся токен;
-//   • device_attestation: реальный токен устройства; если он пуст или сбор
-//     упал — константа «dddddddddddddddddddddddddddddddd» (сервер её
-//     принимает, длина ≥16);
-//   • register/refresh — «bare»-запросы: БЕЗ Authorization и без гейта
-//     по токену (токена ещё нет — раньше именно из-за этого register
-//     падал с «ApiException(401): нет сессии», не доходя до сервера);
-//   • все остальные запросы несут Authorization: Bearer <access_token>;
-//   • ровно 1 авто-повтор при 401 на любом запросе, кроме register:
-//     перерегистрация device_id → новый токен → повтор исходного запроса;
+//     TokenStore;
+//   • register/refresh — «bare»-запросы: БЕЗ Authorization;
+//   • ровно 1 авто-повтор при 401 на любом запросе, кроме register;
 //   • без токена ни один обычный запрос не отправляется (радар ждёт сессию).
+//
+// trace_incomplete УДАЛЁН: сервер отвечает 422 trace_incomplete_not_allowed
+// и ставит флаг — клиент не отправляет поле вовсе (ТЗ п.3).
 import 'dart:async';
 import 'dart:convert';
 
@@ -23,23 +21,17 @@ import 'package:http/http.dart' as http;
 
 import '../models.dart';
 import 'device_attestation.dart';
-import 'sensor_trace.dart';
 import 'token_store.dart';
 
-/// Фоллбек-аттестация (финальный список п.3): принимается сервером MVP-1
-/// (BasicVerifier — только проверка длины), используется, если реальный
-/// attestation пуст или его получение упало.
-const fallbackDeviceAttestation =
-    'dddddddddddddddddddddddddddddddd';
-
-/// Таймаут одного HTTP-запроса: защита от «вечного» ожидания (экран профиля
-/// дополнительно ограничивает себя 5 с поверх этого).
+/// Таймаут одного HTTP-запроса.
 const defaultRequestTimeout = Duration(seconds: 15);
 
 class ApiException implements Exception {
   final int statusCode;
   final String message;
-  ApiException(this.statusCode, this.message);
+  /// Машиночитаемый код ошибки сервера (trace_too_short, mock_location, …).
+  final String code;
+  ApiException(this.statusCode, this.message, {this.code = ''});
 
   @override
   String toString() => 'ApiException($statusCode): $message';
@@ -68,12 +60,10 @@ class ApiClient {
 
   String? get accessToken => _access;
 
-  /// Сохранённый адрес кошелька Kavery (TokenStore) или null, если ещё
-  /// не привязан. Только публичный адрес; приватный ключ не хранится.
+  /// Сохранённый адрес кошелька Kavery (TokenStore) или null.
   Future<String?> get kaveryAddress => TokenStore.read(kaveryAddressKey);
 
-  /// Запомнить адрес кошелька Kavery (TokenStore) локально (уходит на сервер при следующей
-  /// перерегистрации device_id).
+  /// Запомнить адрес кошелька Kavery (TokenStore) локально.
   Future<bool> saveKaveryAddress(String addr) =>
       TokenStore.write(kaveryAddressKey, addr);
 
@@ -83,11 +73,10 @@ class ApiClient {
   /// Поток событий «нужен новый access» (для WS-переподключения).
   Stream<String> get onAccessRefreshed => _refreshController.stream;
 
-  // ── Auth (ТЗ 3.3) ──
+  // ── Auth (ТЗ 3.3 + античит п.2) ──
 
-  /// Гарантия сессии ДО любых запросов: восстановить сохранённые токены
-  /// или зарегистрировать device_id. Идемпотентно, без гонок (single-flight).
-  /// При ошибке флаг сбрасывается — можно повторить (сервер мог вернуться).
+  /// Гарантия сессии ДО любых запросов: TEE-регистрация device_id.
+  /// Идемпотентно, без гонок (single-flight). Без TEE — IntegrityException.
   Future<void> ensureSession() {
     return _ensureSession ??= _ensureSessionNow().catchError((Object e) {
       _ensureSession = null; // разрешить повторную попытку
@@ -101,24 +90,23 @@ class ApiClient {
     if (_access != null) return;
     final id = await DeviceIdentity().deviceId;
     final addr = await TokenStore.read(kaveryAddressKey);
-    await register(id, await getDeviceAttestation(), kaveryAddress: addr);
+    await register(id, kaveryAddress: addr);
   }
 
+  /// TEE-регистрация: challenge (kind=register) → ключ AndroidKeyStore →
+  /// POST /auth/register. Без валидной аттестации регистрации нет (ТЗ п.2).
   Future<void> register(
-    String deviceId,
-    String deviceAttestation, {
+    String deviceId, {
     String? kaveryAddress,
   }) async {
-    // Фоллбек: пустая/упавшая аттестация не должна ломать регистрацию.
-    final att = deviceAttestation.isEmpty
-        ? fallbackDeviceAttestation
-        : deviceAttestation;
+    final challenge = await deviceChallenge(kind: 'register', deviceId: deviceId);
+    final proof =
+        await IntegrityChannel.generateKeyAttestation(challenge: challenge);
     final body = <String, dynamic>{
       'device_id': deviceId,
-      'device_attestation': att,
+      'device_attestation': proof.toJson(),
     };
     // Привязка кошелька Kavery при регистрации: только публичный адрес.
-    // Пустое значение — норма (можно привязать позже в профиле).
     if (kaveryAddress != null && isValidKaveryAddress(kaveryAddress)) {
       body['kavery_address'] = kaveryAddress;
     }
@@ -166,8 +154,8 @@ class ApiClient {
       try {
         await refresh();
       } catch (_) {
-        // refresh-токен недействителен — перерегистрируемся (тот же device_id,
-        // сервер вернёт того же игрока).
+        // refresh-токен недействителен — TEE-перерегистрация (тот же device_id,
+        // сервер вернёт того же игрока и пере-привяжет ключ).
         _access = null;
       }
     }
@@ -176,6 +164,28 @@ class ApiClient {
   Future<String> _token() async {
     if (_access == null) throw ApiException(401, 'нет сессии');
     return _access!;
+  }
+
+  // ── Device challenges (античит п.2/п.9) ──
+
+  /// POST /api/v1/device/challenge: kind=register (без JWT, привязка к
+  /// device_id) или kind=device_proof (с JWT, привязка к пользователю).
+  Future<DeviceChallenge> deviceChallenge({
+    String kind = 'register',
+    String? deviceId,
+  }) async {
+    final out = await _call('POST', '/api/v1/device/challenge',
+        body: {'device_id': deviceId ?? '', 'kind': kind},
+        bare: kind != 'device_proof');
+    return DeviceChallenge.fromJson(out);
+  }
+
+  /// POST /api/v1/attestations/challenge: одноразовый challenge, привязанный
+  /// к user+spawn (ТЗ п.5.1). Сбор трассы стартует ПОСЛЕ его получения.
+  Future<AttestationChallenge> attestationChallenge(String spawnId) async {
+    final out = await _call('POST', '/api/v1/attestations/challenge',
+        body: {'spawn_id': spawnId});
+    return DeviceChallenge.fromJson(out);
   }
 
   // ── User (ТЗ 3.4) ──
@@ -199,14 +209,44 @@ class ApiClient {
     return Profile.fromJson(out);
   }
 
-  // ── Spawns (ТЗ 3.1, 6) ──
+  // ── Spawns (ТЗ 3.1 + античит п.4) ──
 
-  /// Сканирование: сервер прогоняет алгоритм спавна для игрока в точке.
-  Future<Spawn?> scan({required GeoPoint at}) async {
-    final out = await _call('POST', '/api/v1/spawns/scan',
-        body: {'lat': at.lat, 'lng': at.lng}, allowConflict: true);
-    if (out.isEmpty) return null; // 409: лимит/нет кандидатов — норма (ТЗ 13)
-    return Spawn.fromJson(out);
+  /// Скан персонального спавна: location + device_proof (TEE-подпись
+  /// challenge kind=device_proof). 409 (активный осколок/лимиты) — норма
+  /// (ТЗ 13): при spawn_already_active возвращается текущий осколок.
+  Future<Spawn?> scan({
+    required double lat,
+    required double lng,
+    required double accuracyM,
+    required DeviceProof deviceProof,
+    bool mockDetected = false,
+  }) async {
+    final body = <String, dynamic>{
+      'location': {
+        'lat': lat,
+        'lng': lng,
+        'accuracy_m': accuracyM,
+        'timestamp_ms': DateTime.now().millisecondsSinceEpoch,
+      },
+      'device_proof': deviceProof.toJson(),
+      'mock_detected': mockDetected,
+    };
+    final resp = await _raw('POST', '/api/v1/spawns/scan', body);
+    if (resp.$1 >= 200 && resp.$1 < 300) {
+      return Spawn.fromJson(resp.$2);
+    }
+    if (resp.$1 == 409) {
+      // spawn_already_active: тело содержит текущий осколок — покажем его.
+      final cur = resp.$2['spawn'];
+      if (cur is Map<String, dynamic>) {
+        try {
+          return Spawn.fromJson(cur);
+        } catch (_) {/* норма: лимиты/нет кандидатов */}
+      }
+      return null;
+    }
+    throw ApiException(resp.$1, resp.$2['error'] as String? ?? 'HTTP ${resp.$1}',
+        code: resp.$2['code'] as String? ?? '');
   }
 
   Future<List<Spawn>> nearby({required GeoPoint at, double radius = 500}) async {
@@ -219,28 +259,34 @@ class ApiClient {
   Future<Map<String, dynamic>> verifySpawn(String spawnId) =>
       _call('GET', '/api/v1/spawns/$spawnId/verify');
 
-  // ── Attestations (ТЗ 3.2, 6) ──
+  // ── Attestations (ТЗ п.5/п.9) ──
 
-  /// [traceIncomplete] — MVP-фоллбек (ТЗ-Архимед п.3): датчики недоступны
-  /// или стримы не дали ≥3 точек. Подача уходит с флагом вместо отказа —
-  /// сервер принимает её (attestation.Request.TraceIncomplete), а не
-  /// отклоняет «sensor_trace не прошёл проверку» до награды.
+  /// Аттестация: challenge_id + трасса 12–20 точек + TEE-аттестация +
+  /// trace_hash (SHA256(canonical_json)). Поле trace_incomplete НЕ
+  /// отправляется — сервер отклоняет его с 422 и флагом (ТЗ п.3).
   Future<Map<String, dynamic>> attest({
     required String spawnId,
-    required GeoPoint point,
-    required String deviceAttestation,
-    required List<Map<String, dynamic>> sensorTrace,
-    bool traceIncomplete = false,
+    required AttestationChallenge challenge,
+    required DeviceProof deviceAttestation,
+    required List<TracePoint> sensorTrace,
+    required String traceHash,
   }) async {
+    final last = sensorTrace.last;
     final body = <String, dynamic>{
       'spawn_id': spawnId,
       'timestamp': DateTime.now().millisecondsSinceEpoch,
-      'point': point.toJson(),
-      'device_attestation': deviceAttestation,
-      'sensor_trace': sensorTrace,
+      'point': {'lat': last.lat, 'lng': last.lng},
+      'challenge_id': challenge.challengeId,
+      'device_attestation': deviceAttestation.toJson(),
+      'sensor_trace': sensorTrace.map((p) => p.toJson()).toList(),
+      'trace_hash': traceHash,
     };
-    if (traceIncomplete) body['trace_incomplete'] = true;
-    return _call('POST', '/api/v1/attestations', body: body);
+    final resp = await _raw('POST', '/api/v1/attestations', body);
+    if (resp.$1 >= 200 && resp.$1 < 300) {
+      return resp.$2;
+    }
+    throw ApiException(resp.$1, resp.$2['error'] as String? ?? 'HTTP ${resp.$1}',
+        code: resp.$2['code'] as String? ?? '');
   }
 
   // ── Chain (ТЗ 6) ──
@@ -253,8 +299,6 @@ class ApiClient {
 
   // ── Season (ТЗ 4.1 п.5: кооп-цель сезона «Город собрал X / N») ──
 
-  /// Прогресс кооп-цели сезона: сколько город собрал всего, сколько из
-  /// этого у текущего игрока, какая цель (SEASON_GOAL сервера).
   Future<SeasonGoal> seasonGoal() async {
     final out = await _call('GET', '/api/v1/season/goal');
     return SeasonGoal.fromJson(out);
@@ -262,8 +306,7 @@ class ApiClient {
 
   // ── общий механизм ──
 
-  /// bare=true — для auth-запросов (register/refresh): без ensureSession,
-  /// БЕЗ заголовка Authorization и без 401-повтора (иначе рекурсия).
+  /// bare=true — для auth/challenge-запросов без токена.
   Future<Map<String, dynamic>> _call(
     String method,
     String path, {
@@ -272,13 +315,37 @@ class ApiClient {
     bool bare = false,
     bool retried = false,
   }) async {
+    final (code, out) = await _raw(method, path, body, bare: bare);
+    // Ровно 1 авто-повтор при 401 (кроме auth-запросов): TEE-перерегистрация
+    // → новый токен → повтор исходного запроса.
+    if (code == 401 && !bare && !retried) {
+      _access = null;
+      final id = await DeviceIdentity().deviceId;
+      final addr = await TokenStore.read(kaveryAddressKey);
+      await register(id, kaveryAddress: addr);
+      return _call(method, path,
+          body: body, allowConflict: allowConflict, retried: true);
+    }
+    if (code >= 200 && code < 300) {
+      return out;
+    }
+    if (code == 409 && allowConflict) return <String, dynamic>{};
+    throw ApiException(code, out['error'] as String? ?? 'HTTP $code',
+        code: out['code'] as String? ?? '');
+  }
+
+  /// _raw — низкоуровневый вызов: (status, decoded body).
+  Future<(int, Map<String, dynamic>)> _raw(
+    String method,
+    String path,
+    Map<String, dynamic>? body, {
+    bool bare = false,
+  }) async {
     // Регистрация/восстановление сессии — до ЛЮБОГО обычного запроса.
     if (!bare) await ensureSession();
     final uri = Uri.parse('$baseUrl$path');
     final req = http.Request(method, uri)
       ..headers['Content-Type'] = 'application/json';
-    // bare: токена может не быть — запрос без Authorization (иначе register
-    // никогда не выполнился бы). Все обычные запросы — Bearer <token>.
     if (!bare) {
       final token = await _token();
       req.headers['Authorization'] = 'Bearer $token';
@@ -290,24 +357,14 @@ class ApiClient {
         .timeout(defaultRequestTimeout);
     final (httpResponse, text) = resp;
     final code = httpResponse.statusCode;
-    // Ровно 1 авто-повтор при 401 (кроме auth-запросов): перерегистрация
-    // device_id → новый токен → повтор исходного запроса.
-    if (code == 401 && !bare && !retried) {
-      _access = null;
-      final id = await DeviceIdentity().deviceId;
-      final addr = await TokenStore.read(kaveryAddressKey);
-      await register(id, await getDeviceAttestation(), kaveryAddress: addr);
-      return _call(method, path,
-          body: body, allowConflict: allowConflict, retried: true);
+    Map<String, dynamic> out = {};
+    if (text.isNotEmpty) {
+      try {
+        out = jsonDecode(text) as Map<String, dynamic>;
+      } catch (_) {
+        out = {'error': text};
+      }
     }
-    if (code >= 200 && code < 300) {
-      return text.isEmpty ? <String, dynamic>{} : jsonDecode(text) as Map<String, dynamic>;
-    }
-    if (code == 409 && allowConflict) return <String, dynamic>{};
-    String msg = 'HTTP $code';
-    try {
-      msg = ((jsonDecode(text) as Map<String, dynamic>)['error'] as String?) ?? msg;
-    } catch (_) {}
-    throw ApiException(code, msg);
+    return (code, out);
   }
 }

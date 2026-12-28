@@ -1,31 +1,27 @@
-// Тест хука выплат: принятая аттестация создаёт payout (с адресом → queued,
-// без адреса → pending_address) на сумму начисленной награды.
+// Тесты выплатного контура античита (ТЗ п.6): payout создаётся ТОЛЬКО для
+// verified-аттестаций, при теневом бане queued/pending_address замораживаются.
 package attestation
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 	"time"
 
-	"shards/internal/cache"
 	"shards/internal/chainclient"
 	"shards/internal/kaverytx"
 	"shards/internal/model"
 	"shards/internal/payout"
-	"shards/internal/spawn"
 	"shards/internal/store/mem"
 )
 
 var payoutPlayerAddr = "0x" + strings.Repeat("ab", 20)
 
-func TestSubmitCreatesPayout(t *testing.T) {
-	center := model.GeoPoint{Lat: 55.75, Lng: 37.61}
-	st := mem.New()
-	osm := &testOSM{center: center}
-	spawner := spawn.NewService(st, cache.NewMem(), osm, st.Zones, testUUID, 1_000_000, 3.0)
-
-	// Выплатный сервис на том же хранилище (узел-заглушка: хук его не касается).
+// newPayoutEnv — выплатный сервис на mem-хранилище (узел-заглушка: хук его
+// не касается). Возвращает сервис и адрес игрока.
+func newPayoutEnv(t *testing.T, st *mem.Store) (*payout.Service, string) {
+	t.Helper()
 	key, err := kaverytx.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -34,83 +30,75 @@ func TestSubmitCreatesPayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paySvc := payout.New(st, pchain, key, key.Address())
+	return payout.New(st, pchain, key, key.Address()), payoutPlayerAddr
+}
 
-	svc := NewService(st, cache.NewMem(), memDeviceVerifier{}, &capturePublisher{}, testUUID)
-	svc.SetRewardSink(paySvc)
-
-	// Игрок с привязанным адресом кошелька и игрок без адреса.
-	if err := st.CreateUser(&model.User{ID: "p-addr", DeviceID: "dev-p-addr", Reputation: 100,
-		KaveryAddress: payoutPlayerAddr, Settings: model.UserSettings{RadarRadiusM: 300}}); err != nil {
+// ensureUserAddr — игрок с привязанным адресом кошелька.
+func ensureUserAddr(t *testing.T, e *envAttest, id, addr string) {
+	t.Helper()
+	if err := e.st.CreateUser(&model.User{ID: id, DeviceID: "dev-" + id, Reputation: 100,
+		Flags: []string{}, KaveryAddress: addr, Settings: model.UserSettings{RadarRadiusM: 300}}); err != nil {
 		t.Fatal(err)
-	}
-	if err := st.CreateUser(&model.User{ID: "p-noaddr", DeviceID: "dev-p-noaddr", Reputation: 100,
-		Settings: model.UserSettings{RadarRadiusM: 300}}); err != nil {
-		t.Fatal(err)
-	}
-
-	now := time.Now()
-	// Спавн → аттестация → payout queued (адрес есть).
-	sp1, err := spawner.Create("p-addr", center, now)
-	if err != nil {
-		t.Fatalf("спавн 1: %v", err)
-	}
-	res1, err := svc.Submit("p-addr", validRequest(sp1, sp1.CreatedAt), "ip", 1)
-	if err != nil || !res1.Accepted {
-		t.Fatalf("аттестация 1: %v", err)
-	}
-	// Второй спавн создаём ПОСЛЕ аттестации первого: claimed-осколки
-	// не мешают анти-кластеру (активных осколков рядом нет).
-	sp2, err := spawner.Create("p-noaddr", center, now.Add(time.Second))
-	if err != nil {
-		t.Fatalf("спавн 2: %v", err)
-	}
-	res2, err := svc.Submit("p-noaddr", validRequest(sp2, sp2.CreatedAt), "ip", 1)
-	if err != nil || !res2.Accepted {
-		t.Fatalf("аттестация 2: %v", err)
-	}
-
-	// С адресом → queued на сумму начисленной награды (1 000 000 нит = 1 KERY).
-	ps := st.PayoutsByUser("p-addr")
-	if len(ps) != 1 {
-		t.Fatalf("выплат p-addr: %d", len(ps))
-	}
-	if ps[0].Status != model.PayoutStatusQueued ||
-		ps[0].Address != payoutPlayerAddr ||
-		ps[0].AmountNit != res1.Reward || ps[0].AmountNit != 1_000_000 {
-		t.Fatalf("payout p-addr: %+v (reward %d)", ps[0], res1.Reward)
-	}
-	// Без адреса → pending_address, адрес пуст.
-	ps2 := st.PayoutsByUser("p-noaddr")
-	if len(ps2) != 1 {
-		t.Fatalf("выплат p-noaddr: %d", len(ps2))
-	}
-	if ps2[0].Status != model.PayoutStatusPendingAddress ||
-		ps2[0].Address != "" || ps2[0].AmountNit != 1_000_000 {
-		t.Fatalf("payout p-noaddr: %+v", ps2[0])
 	}
 }
 
-// Без хука (SetRewardSink не вызван) аттестации работают как раньше —
-// выплат нет.
-func TestSubmitWithoutRewardSinkNoPayouts(t *testing.T) {
-	center := model.GeoPoint{Lat: 55.75, Lng: 37.61}
-	st := mem.New()
-	osm := &testOSM{center: center}
-	spawner := spawn.NewService(st, cache.NewMem(), osm, st.Zones, testUUID, 1_000_000, 3.0)
-	svc := NewService(st, cache.NewMem(), memDeviceVerifier{}, nil, testUUID)
-	if err := st.CreateUser(&model.User{ID: "p-plain", DeviceID: "dev-p-plain", Reputation: 100,
-		Settings: model.UserSettings{RadarRadiusM: 300}}); err != nil {
+// payout без аттестации-основания отклоняется хуком (ТЗ п.6.1, обратная защита).
+func TestPayoutHookRequiresAttestationID(t *testing.T) {
+	e := newEnv(t)
+	paySvc, _ := newPayoutEnv(t, e.st)
+	paySvc.OnAttestationRewarded("u-x", 1_000_000, payoutPlayerAddr, "")
+	if ps := e.st.PayoutsByUser("u-x"); len(ps) != 0 {
+		t.Fatalf("payout без attestation_id создан: %+v", ps)
+	}
+	paySvc.OnAttestationRewarded("u-x", 1_000_000, payoutPlayerAddr, "att-42")
+	ps := e.st.PayoutsByUser("u-x")
+	if len(ps) != 1 || ps[0].AttestationID != "att-42" {
+		t.Fatalf("payout с attestation_id: %+v", ps)
+	}
+}
+
+// Теневой бан (ТЗ п.6.3): воркер не отправляет выплаты забаненного игрока,
+// queued/pending_address → failed (заморожены до ручного разбора).
+func TestShadowbanFreezesPayouts(t *testing.T) {
+	e := newEnv(t)
+	paySvc, addr := newPayoutEnv(t, e.st)
+	ensureUserAddr(t, e, "p-ban", addr)
+
+	// Две выплаты: queued (адрес есть) и pending_address.
+	if err := e.st.CreatePayout(&model.Payout{UserID: "p-ban", Address: addr, AmountNit: 1_000_000,
+		Status: model.PayoutStatusQueued, CreatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	sp, err := spawner.Create("p-plain", center, time.Now())
-	if err != nil {
+	if err := e.st.CreatePayout(&model.Payout{UserID: "p-ban", AmountNit: 500_000,
+		Status: model.PayoutStatusPendingAddress, CreatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Submit("p-plain", validRequest(sp, sp.CreatedAt), "ip", 1); err != nil {
-		t.Fatalf("аттестация: %v", err)
+	// Чужая выплата — не трогается.
+	if err := e.st.CreatePayout(&model.Payout{UserID: "p-other", AmountNit: 1,
+		Status: model.PayoutStatusQueued, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
 	}
-	if ps := st.PayoutsByUser("p-plain"); len(ps) != 0 {
-		t.Fatalf("без хука созданы выплаты: %+v", ps)
+
+	// Тик воркера: игрок в теневом бане → заморозка, отправки нет.
+	u, _ := e.st.UserByID("p-ban")
+	u.ShadowBan = true
+	if err := e.st.UpdateUser(u); err != nil {
+		t.Fatal(err)
+	}
+	if err := paySvc.Tick(context.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	mine := e.st.PayoutsByUser("p-ban")
+	if len(mine) != 2 {
+		t.Fatalf("выплат: %d", len(mine))
+	}
+	for _, p := range mine {
+		if p.Status != model.PayoutStatusFailed {
+			t.Fatalf("payout не заморожен: %+v", p)
+		}
+	}
+	other := e.st.PayoutsByUser("p-other")
+	if len(other) != 1 || other[0].Status != model.PayoutStatusQueued {
+		t.Fatalf("чужая выплата затронута: %+v", other)
 	}
 }

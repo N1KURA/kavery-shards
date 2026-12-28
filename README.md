@@ -1,8 +1,122 @@
-# Kavery Shards MVP-1 — реализация Этапов 0–1 (ТЗ v1.1)
+# Kavery Shards MVP-1 — реализация Этапов 0–1 (ТЗ v1.1) + античит-контур
 
 Реализация по ТЗ «Kavery Shards (OrbFind) — MVP-1» v1.1: серверный контур (Go),
-схема PostgreSQL/PostGIS, OSM-пайплайн, каркас Flutter-клиента и **проверенная
-live-интеграция с реальным узлом Kavery 1.5.11.12**.
+схема PostgreSQL/PostGIS, OSM-пайплайн, каркас Flutter-клиента, **проверенная
+live-интеграция с реальным узлом Kavery 1.5.11.12** и **античит-контур
+«закрыть читерство и несанкционированный спавн»**: выплаты KERY только за
+доказанный реальный поход (TEE-аттестация APK, персональные спавны, трасса
+12–20 точек, датчики, флаги/теневой бан).
+
+## Античит: выплаты KERY только за доказанный реальный поход (ТЗ п.1–12)
+
+### Что запрещено (критерий приёмки)
+
+Без **валидной аппаратной TEE-аттестации APK**, без **10–20 реальных точек
+движения 5+ м**, без **датчиков** и с любым признаком **mock/root/эмулятора** —
+`scan`, `attestation`, начисление баланса и payout невозможны; попытка даёт
+отказ (403/422 с машиночитаемым `code`) и **флаг**. Три флага → теневой бан
+(`403 shadowbanned`), выплаты заморожены. `trace_incomplete` как путь к награде
+удалён полностью (`422 trace_incomplete_not_allowed`).
+
+### Сервер (Go, `server/internal/`)
+
+| Компонент | Что делает | Где |
+|---|---|---|
+| TEE-верификатор | цепочка X.509 до вшитого корня Google (RSA+ECDSA; тестовый корень — только через env ATTEST_TEST_ROOT_PEM), разбор KeyDescription (OID 1.3.6.1.4.1.11129.2.1.17): challenge байт-в-байт, securityLevel TEE/StrongBox (Software → 403 tee_required), verified boot, пакет + SHA-256 сертификата подписи APK, подпись challenge листовым ключом | `internal/tee/` |
+| Challenge-стор | одноразовые challenge (TTL 60 с, kind register/device_proof/attestation, привязка user+spawn; потребление атомарно — только при успехе) | `internal/challenge/` |
+| tracecheck | 12–20 точек × 250 мс: dt 150–1000 мс, окно 2.5–6 с, скорость шага 0.2–2.8 м/с, путь ≥5 м, финал ≤30 м от осколка, приближение ≥5 м, скачки >35 м запрещены, acc 5–14 м/с² у ≥90% точек + std ≥0.25, gyro/mag не константны, heading ≤60°/шаг | `internal/tracecheck/` |
+| Персональные спавны | spawns.user_id = владельцу; `/spawns/nearby` — только свои; чужой spawn → 403 foreign_spawn + флаг; ≤1 активный, cooldown 120 с, ≤1 скан/15 с, ≤20/час на район, анти-кластер 200 м | `internal/spawn/` |
+| Флаги/теневой бан | trace_incomplete, mock_location, foreign_spawn, bad_device_attestation, trace_too_short, teleport, no_movement, sensors_static, impossible_speed, replay, скан без device_proof → attempt_flags++; ≥3 → shadowban (403), выплаты queued/pending_address → failed (заморозка до ручного разбора) | `internal/anticheat/`, `internal/attestation/` |
+| Гейтинг выплат | payout создаётся ТОЛЬКО после всех проверок при attestation.verified=true, флаги пусты, mock=false, trace_incomplete=false; несёт attestation_id для трассируемости; воркер не отправляет выплаты забаненным | `internal/payout/` |
+| Play Integrity (опционально) | при PLAY_INTEGRITY_PROJECT_ID + PLAY_INTEGRITY_SA_JSON — требование MEETS_DEVICE_INTEGRITY; без GCP-ключей не блокирует MVP | `internal/playintegrity/` |
+
+### Client (Flutter/Android, `client/`)
+
+- **`kavery/integrity`** (MainActivity.kt): `checkMockLocation` (isMock /
+isFromMockProvider / ALLOW_MOCK_LOCATION / AppOps OPSTR_MOCK_LOCATION),
+`generateKeyAttestation` (новый EC P-256 ключ в AndroidKeyStore с
+setAttestationChallenge, подпись SHA256(challenge_hex\|payload), цепочка X.509;
+эмулятор/нет TEE → ошибка, без фоллбеков), `sensorsAvailable`.
+- **Регистрация/скан/аттестация** начинаются с challenge: `/device/challenge`
+(kind=register без JWT / kind=device_proof с JWT), `/attestations/challenge`
+(user+spawn). Фоллбек-константа `dddd…` и поле `trace_incomplete` удалены.
+- **Трасса**: 12–20 точек × 250 мс (окно 2.5–5 с), таймер всегда идёт; нет
+GPS >1 с / более 2 точек подряд на радарном фиксе — отмена, подача не
+отправляется; `trace_hash = SHA256(canonical_json(trace))` считается на
+клиенте и на сервере (контрактный тест — `client/test/trace_hash_test.dart`).
+- **Экран подписания**: mock/датчики-гейт → challenge → запись трассы
+(«пройдите 5–10 м к осколку, не останавливайтесь») → TEE → отправка; при
+отказе — причина сервера (too_far/no_movement/mock_location/…) и БЕЗ кнопки
+повторной отправки (только новый challenge/сбор через радар).
+
+### Подпись APK (pilot)
+
+Фиксированный пилотный keystore для debug и release
+(client/android/app/build.gradle.kts): SHA-256 сертификата стабилен между
+сборками. Keystore хранится в репо как base64 (`client/android/pilot.p12.b64`,
+пароль `kavery-pilot-2026`) и материализуется при сборке (файл pilot.p12
+gенерируется и в git не попадает):
+
+```
+APK_CERT_SHA256=C52CA13B5546EEF933621D0C1A6CD53B4EEDF61531DF89A56AEF32F9AD85CB6F
+```
+
+CI (`.github/workflows/build-apk.yml`) сверяет сертификат собранного APK с
+этим значением. Сервер обязан получить его в env `APK_CERT_SHA256`; без
+переменной сервер отклоняет все аттестации (fail-closed).
+
+### Переменные окружения античита
+
+`APK_CERT_SHA256` (обязателен; иначе fail-closed), `APK_PACKAGE`
+(по умолчанию `app.kavery.shards.kavery_shards`), `REQUIRE_VERIFIED_BOOT`
+(true по умолчанию; false — только отладка на своём устройстве через env, не
+в коде), `ATTEST_CHALLENGE_TTL` (60s), `ATTEST_TEST_ROOT_PEM` (**только
+тесты/e2e**), `PLAY_INTEGRITY_PROJECT_ID` + `PLAY_INTEGRITY_SA_JSON`
+(опционально).
+
+### Проверка curl-ом (п.12.3 приёмки)
+
+```bash
+BASE=http://127.0.0.1:8080
+
+# 1) Скан без device_proof → 403 device_proof_required (+ флаг пользователю)
+curl -s -X POST $BASE/api/v1/spawns/scan \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"lat":55.75,"lng":37.61}'
+# → {"error":"device_proof_required: …","code":"device_proof_required"}
+
+# 2) Аттестация с trace_incomplete=true → 422 trace_incomplete_not_allowed (+ флаг)
+curl -s -X POST $BASE/api/v1/attestations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"spawn_id":"…","challenge_id":"…","trace_incomplete":true,
+       "device_attestation":{…},"sensor_trace":[…],"trace_hash":"…"}'
+# → {"error":"trace_incomplete_not_allowed: …","code":"trace_incomplete_not_allowed"}
+
+# 3) Аттестация с 5 точками → 422 trace_too_short (+ флаг)
+#    (sensor_trace из 5 элементов; сервер отрежет раньше — tracecheck)
+
+# 4) Нормальная аттестация с TEE → 201 и строка payout (в тесте с мок-узлом):
+#    - device/challenge → ключ AndroidKeyStore → register;
+#    - device/challenge kind=device_proof → подпись → /spawns/scan (201);
+#    - /attestations/challenge → трасса 20 точек → TEE → /attestations (201,
+#      verified=true);
+#    - payouts: SELECT status FROM payouts WHERE attestation_id='<att.id>' →
+#      queued → (воркер, мок-узел) → sent.
+```
+
+Все сценарии покрыты автотестами: `go test ./...` (сценарии ТЗ п.11: 422-коды,
+флаги, теневой бан, replay, foreign_spawn, mock, лимиты скана, чужие спавны,
+TEE-парсер) и `flutter test` (trace_hash-контракт, TEE-канал, сбор трассы,
+скан с device_proof).
+
+### Журналы (п.7)
+
+Логи античита пишут `reason` и **uid_hash=sha256(user_id)[:8]** (НЕ сырой
+user_id), без координат и device_id — прежнее правило сохранено:
+`[anticheat] flag: uid_hash=1a2b3c4d reason=mock_location flags=1`.
+
+---
 
 ## Что сделано (по разделам ТЗ)
 

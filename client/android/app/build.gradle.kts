@@ -4,6 +4,27 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// ── Пилотная подпись (ТЗ «закрыть читерство» п.2.3) ──
+// Единый фиксированный keystore для debug и release: SHA-256 сертификата APK
+// в CI не меняется от сборки к сборке — сервер принимает аттестации только
+// от APK с APK_CERT_SHA256:
+//   C52CA13B5546EEF933621D0C1A6CD53B4EEDF61531DF89A56AEF32F9AD85CB6F
+// Keystore хранится в репо как base64 (pilot.p12.b64) и материализуется
+// при конфигурации (пилотный ключ не секретен: персональные осколки
+// защищены TEE-аттестацией устройства, а не подписью APK в отрыве).
+// Для прод-релиза замените на секретный keystore в CI-секретах.
+val pilotB64 = rootProject.file("android/pilot.p12.b64")
+val pilotKeystoreFile = rootProject.file("android/pilot.p12")
+val pilotKeystorePassword = "kavery-pilot-2026"
+
+// Декодировать pilot.p12.b64 → pilot.p12 до конфигурации подписи
+// (файл генерируется, в git не попадает — см. client/android/.gitignore).
+if (!pilotKeystoreFile.exists() && pilotB64.exists()) {
+    val bytes = java.util.Base64.getMimeDecoder()
+        .decode(pilotB64.readText().replace("\\s".toRegex(), ""))
+    pilotKeystoreFile.writeBytes(bytes)
+}
+
 android {
     namespace = "app.kavery.shards.kavery_shards"
     compileSdk = flutter.compileSdkVersion
@@ -14,7 +35,6 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "app.kavery.shards.kavery_shards"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
@@ -28,11 +48,26 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("pilot") {
+            storeFile = pilotKeystoreFile
+            storeType = "PKCS12"
+            storePassword = pilotKeystorePassword
+            keyAlias = "pilot"
+            keyPassword = pilotKeystorePassword
+        }
+    }
+
     buildTypes {
+        debug {
+            // Фиксированная подпись и для debug (пилот собирается в CI debug-APK).
+            signingConfig = signingConfigs.getByName("pilot")
+        }
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Фиксированная пилотная подпись: SHA-256 сертификата стабилен.
+            signingConfig = signingConfigs.getByName("pilot")
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }

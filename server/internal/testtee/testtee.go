@@ -229,9 +229,9 @@ func derInt(v int64) []byte {
 	return derTLV(0x02, b)
 }
 
-func derEnum(v int64) []byte  { return derTLV(0x0A, derInt(v)[2:]) }
+func derEnum(v int64) []byte   { return derTLV(0x0A, derInt(v)[2:]) }
 func derOctet(b []byte) []byte { return derTLV(0x04, b) }
-func derUTF8(s string) []byte { return derTLV(0x0C, []byte(s)) }
+func derUTF8(s string) []byte  { return derTLV(0x0C, []byte(s)) }
 
 func derBool(v bool) []byte {
 	x := byte(0)

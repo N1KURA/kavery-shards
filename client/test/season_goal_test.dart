@@ -19,6 +19,8 @@ import 'package:kavery_shards/services/api_client.dart';
 import 'package:kavery_shards/services/token_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'fake_integrity.dart';
+
 /// Мок-HTTP (как в api_client_test.dart): запоминает запросы, отвечает
 /// responder-ом.
 class FakeHttpClient extends http.BaseClient {
@@ -49,10 +51,14 @@ http.Response json(Map<String, dynamic> body, [int code = 200]) =>
 const fullAddress = '0xa1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     TokenStore.resetForTests();
+    mockIntegrityChannel();
   });
+  tearDown(resetIntegrityChannel);
 
   test('SeasonGoal.fromJson читает ключ "me" из ответа сервера', () {
     final g = SeasonGoal.fromJson({
@@ -76,6 +82,8 @@ void main() {
       () async {
     final fake = FakeHttpClient((client, req) async {
       switch (req.url.path) {
+        case '/api/v1/device/challenge':
+          return deviceChallengeResponse(testChallengeId, testChallengeHex);
         case '/api/v1/auth/register':
           return json({'access_token': 'token-1', 'refresh_token': 'r1',
               'expires_in': 900});
@@ -102,6 +110,8 @@ void main() {
     // значит значение взято из /season/goal (ключ me), а не из пагинации.
     final fake = FakeHttpClient((client, req) async {
       switch (req.url.path) {
+        case '/api/v1/device/challenge':
+          return deviceChallengeResponse(testChallengeId, testChallengeHex);
         case '/api/v1/auth/register':
           return json({'access_token': 'token-1', 'refresh_token': 'r1',
               'expires_in': 900});

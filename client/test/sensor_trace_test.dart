@@ -1,0 +1,156 @@
+// Тесты сборщика трассы (ТЗ п.5.1):
+//   • 12–20 точек с t_ms 0, 250, 500… (окно 2.5–5 с);
+//   • points → traceHash корректен;
+//   • нет GPS >1 с → TraceException gps_stale (подача не отправляется);
+//   • координаты/heading/accuracy попадают в точки.
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:geolocator_platform_interface/geolocator_platform_interface.dart';
+import 'package:kavery_shards/services/sensor_trace.dart';
+
+import 'fake_integrity.dart';
+
+/// Мок геолокации: позиции каждые 200 мс (шаг ~0.6 м — пешеходная скорость).
+class _MockGeo extends GeolocatorPlatform {
+  @override
+  Stream<Position> getPositionStream({LocationSettings? locationSettings}) {
+    var i = 0;
+    return Stream.periodic(
+      const Duration(milliseconds: 200),
+      (_) {
+        i++;
+        return _pos(i);
+      },
+    );
+  }
+}
+
+/// Мок «GPS молчит»: стрим не отдаёт ни одного события.
+class _SilentGeo extends GeolocatorPlatform {
+  @override
+  Stream<Position> getPositionStream({LocationSettings? locationSettings}) =>
+      const Stream.empty();
+}
+
+/// Геолокация с heading, пересекающим 0° (wrap-around).
+class _HeadingGeo extends GeolocatorPlatform {
+  @override
+  Stream<Position> getPositionStream({LocationSettings? locationSettings}) {
+    var i = 0;
+    return Stream.periodic(const Duration(milliseconds: 200), (_) {
+      i++;
+      final p = _pos(i);
+      return Position(
+        longitude: p.longitude,
+        latitude: p.latitude,
+        timestamp: p.timestamp,
+        accuracy: p.accuracy,
+        altitude: p.altitude,
+        altitudeAccuracy: p.altitudeAccuracy,
+        heading: 358 + i * 1.4, // 359.4 → 0.8 → 2.2 …
+        headingAccuracy: p.headingAccuracy,
+        speed: p.speed,
+        speedAccuracy: p.speedAccuracy,
+      );
+    });
+  }
+}
+
+Position _pos(int i) => Position(
+      longitude: 37.61 + i * 0.000008,
+      latitude: 55.75 + i * 0.000008,
+      timestamp: DateTime.now(),
+      accuracy: 8,
+      altitude: 150,
+      altitudeAccuracy: 10,
+      heading: 5 + i * 1.5,
+      headingAccuracy: 5,
+      speed: 1.4,
+      speedAccuracy: 0.5,
+    );
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    mockIntegrityChannel();
+  });
+  tearDown(resetIntegrityChannel);
+
+  testWidgets('сбор даёт 12–20 точек с монотонным t_ms 0,250,500…',
+      (tester) async {
+    GeolocatorPlatform.instance = _MockGeo();
+    final collector = SensorTraceCollector(startLat: 55.75, startLng: 37.61);
+    final future = collector.collect();
+    // Прокачиваем фейковые часы: 250 мс за пумп, цель 16 точек (4 с).
+    // 20 пумпов хватает: сбор завершается на 16-м тике, лишние — no-op.
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    final result = await future;
+
+    expect(result.points.length, inInclusiveRange(traceMinPoints, traceMaxPoints));
+    for (var i = 0; i < result.points.length; i++) {
+      expect(result.points[i].tMs, i * traceIntervalMs,
+          reason: 't_ms строго монотонны с шагом 250 мс');
+    }
+    // Окно 2.5–5 с (серверная проверка trace_timing).
+    final window = result.points.last.tMs - result.points.first.tMs;
+    expect(window, inInclusiveRange(traceMinWindowMs, traceMaxWindowMs));
+    // Поля точки: координаты/точность/heading из фиксов, датчики — модули.
+    final p = result.points.first;
+    expect(p.lat, closeTo(55.75, 0.001));
+    expect(p.accuracyM, 8);
+    expect(p.headingDeg, inInclusiveRange(0, 360));
+    expect(p.accM, greaterThan(0));
+    // trace_hash корректен (64 hex).
+    expect(result.traceHash, matches(RegExp(r'^[0-9a-f]{64}$')));
+  });
+
+  testWidgets('heading нормализуется в [0, 360) (wrap-around)', (tester) async {
+    GeolocatorPlatform.instance = _HeadingGeo();
+    final collector = SensorTraceCollector(startLat: 55.75, startLng: 37.61);
+    final future = collector.collect();
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    final result = await future;
+    for (final p in result.points) {
+      expect(p.headingDeg, inInclusiveRange(0, 360));
+    }
+  });
+
+  testWidgets('GPS молчит >1 с → TraceException gps_stale, точек не хватает',
+      (tester) async {
+    GeolocatorPlatform.instance = _SilentGeo();
+    // Без радарного фикса (startLat=null) GPS-стрим молчит → gps_stale.
+    final collector = SensorTraceCollector();
+    final future = collector.collect();
+    // Слушатель подключаем ДО пумпов: ошибка не должна остаться без обработчика.
+    final expectation = expectLater(
+        future,
+        throwsA(isA<TraceException>()
+            .having((e) => e.code, 'code', 'gps_stale')));
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    await expectation;
+  });
+
+  testWidgets('радарный фикс не живёт дольше 2 точек подряд без GPS',
+      (tester) async {
+    // Стартовая позиция от радара есть, но GPS-стрим молчит: 3+ точки подряд
+    // без свежего фикса → отказ (ТЗ п.5.1: последнюю валидную позицию нельзя
+    // использовать более 2 точек подряд).
+    GeolocatorPlatform.instance = _SilentGeo();
+    final collector = SensorTraceCollector(startLat: 55.75, startLng: 37.61);
+    final future = collector.collect();
+    final expectation = expectLater(future, throwsA(isA<TraceException>()));
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    await expectation;
+  });
+}

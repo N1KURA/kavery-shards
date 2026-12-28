@@ -32,6 +32,7 @@ import 'package:provider/provider.dart';
 import '../main.dart';
 import '../services/api_client.dart';
 import '../services/compass_service.dart';
+import '../services/device_attestation.dart';
 import '../services/radar_geometry.dart';
 import '../models.dart';
 import 'onboarding_screen.dart';
@@ -194,10 +195,12 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
       }
     }
     try {
-      // 1) поблизости (радар радиусом из настроек);
+      // 1) поблизости (радар радиусом из настроек; ТОЛЬКО свои спавны —
+      // сервер фильтрует по user_id, ТЗ п.4.2);
       final list = await session.api.nearby(
           at: GeoPoint(lat: me.latitude, lng: me.longitude), radius: 500);
-      // 2) если пусто — триггер спавна (ТЗ 1.1: игрок в сети → рядом спавнится осколок).
+      // 2) если пусто — триггер персонального спавна (ТЗ п.4): скан требует
+      // mock-гейта + device/challenge + TEE-подписи.
       Spawn? spawn;
       for (final s in list) {
         final d = Geolocator.distanceBetween(
@@ -207,8 +210,7 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
           break;
         }
       }
-      spawn ??= await session.api
-          .scan(at: GeoPoint(lat: me.latitude, lng: me.longitude));
+      spawn ??= await _scanWithIntegrity(session.api, me);
       if (!mounted) return;
       setState(() {
         _spawn = spawn;
@@ -228,6 +230,33 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
         }
       });
     }
+  }
+
+  /// Скан с античит-гейтами (ТЗ п.3/п.10): mock-локация или отсутствие TEE —
+  /// ошибка и НЕ сканируем; иначе device/challenge (kind=device_proof) →
+  /// TEE-ключ → POST /spawns/scan с location + device_proof.
+  Future<Spawn?> _scanWithIntegrity(ApiClient api, Position me) async {
+    // 1) mock-локация — не сканируем (ТЗ п.3.1).
+    final mock = await IntegrityChannel.checkMockLocation();
+    if (mock.mock) {
+      throw ApiException(403, 'Обнаружена подмена геолокации — скан запрещён',
+          code: 'mock_location');
+    }
+    // 2) одноразовый challenge (kind=device_proof, привязан к пользователю).
+    final challenge = await api.deviceChallenge(kind: 'device_proof');
+    if (challenge.ttlSeconds <= 0) {
+      throw ApiException(403, 'Challenge истёк — попробуйте снова', code: 'challenge_expired');
+    }
+    // 3) TEE-ключ под challenge (без TEE — ошибка, скан не отправляется).
+    final proof = await IntegrityChannel.generateKeyAttestation(challenge: challenge);
+    // 4) скан с точной локацией и device_proof (сервер сам выбирает точку
+    // спавна в кольце 150–500 м — клиент координаты спавна не задаёт).
+    return api.scan(
+      lat: me.latitude,
+      lng: me.longitude,
+      accuracyM: me.accuracy,
+      deviceProof: proof,
+    );
   }
 
   /// Пересчёт дистанции и геодезического bearing до осколка (0..360).

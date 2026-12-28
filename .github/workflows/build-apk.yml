@@ -1,19 +1,13 @@
 # ═══════════════════════════════════════════════════════════════════════════
-# Kavery Shards MVP-1 — CI.
-#   job server-checks: go vet + go test (модуль server/).
-#   job apk: flutter analyze + сборка APK прямо из client/ репозитория
-#            (без zip-архивов; недостающие файлы Android-обёртки дописывает
-#            flutter create, бинарники gradle-wrapper и иконки — часть шаблона).
-# Сборка DEBUG (flutter build apk --debug --target-platform android-arm64):
-#   release-сборка падала в CI («Could not receive a message from the daemon»),
-#   для пилота debug-APK достаточно; память Gradle ограничена в
-#   client/android/gradle.properties (jvmargs -Xmx2G, MaxMetaspaceSize 512m,
-#   daemon=false, workers.max=1), при ошибке Gradle печатает полный stacktrace
-#   (org.gradle.logging.stacktrace=all там же).
+# Kavery Shards MVP-1 — CI (античит-контур).
+#   job server-checks: go vet + go test (модуль server/) — включает тесты
+#     античита (TEE-парсер, tracecheck, challenge, флаги/теневой бан).
+#   job apk: flutter analyze + flutter test + сборка APK с ФИКСИРОВАННОЙ
+#     пилотной подписью (client/android/pilot.p12.b64 → pilot.p12; SHA-256
+#     сертификата стабилен между сборками — требование античита ТЗ п.2.3):
+#     APK_CERT_SHA256=C52CA13B5546EEF933621D0C1A6CD53B4EEDF61531DF89A56AEF32F9AD85CB6F
 # APK появляется в Artifacts запуска (kavery-shards-apk) вместе с sha256.
-# Адрес сервера больше НЕ обязан быть вшит при сборке: он вводится в
-# онбординге/настройках приложения и хранится в secure_storage.
-# --dart-define=SHARDS_URL остаётся fallback-ом для сборки.
+# Адрес сервера вводится в онбординге/настройках приложения.
 # ═══════════════════════════════════════════════════════════════════════════
 name: Build APK
 
@@ -29,6 +23,10 @@ on:
 
 env:
   SHARDS_URL_DEFAULT: "http://92.242.61.243:8080"
+  # SHA-256 сертификата пилотной подписи (client/android/pilot.p12.b64).
+  # Сервер принимает регистрацию/сканы/аттестации только от APK с этим
+  # сертификатом (env APK_CERT_SHA256 сервера — обязательно, ТЗ п.2.3).
+  APK_CERT_SHA256: "C52CA13B5546EEF933621D0C1A6CD53B4EEDF61531DF89A56AEF32F9AD85CB6F"
 
 jobs:
   server-checks:
@@ -52,7 +50,7 @@ jobs:
         run: go test ./...
 
   apk:
-    name: flutter analyze + APK (arm64, debug)
+    name: flutter analyze + test + APK (arm64, пилотная подпись)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +67,18 @@ jobs:
           grep -q 'android:usesCleartextTraffic="true"' "$M" || \
             { echo "✗ нет android:usesCleartextTraffic=\"true\""; exit 1; }
           echo "✓ Manifest OK: INTERNET + геолокация + cleartext (HTTP по IP)"
+
+      # Фиксированная пилотная подпись: keystore-base64 обязан существовать, а
+      # build.gradle.kts — использовать pilot signing для debug и release (ТЗ п.2.3).
+      - name: Проверка пилотной подписи (pilot.p12.b64)
+        working-directory: client
+        run: |
+          test -f android/pilot.p12.b64 || { echo "✗ нет android/pilot.p12.b64"; exit 1; }
+          grep -q 'pilot.p12.b64' android/app/build.gradle.kts || \
+            { echo "✗ build.gradle.kts не использует pilot.p12.b64"; exit 1; }
+          grep -q 'signingConfigs.getByName("pilot")' android/app/build.gradle.kts || \
+            { echo "✗ debug/release не подписаны пилотным ключом"; exit 1; }
+          echo "✓ Подпись: pilot (debug и release), APK_CERT_SHA256=$APK_CERT_SHA256"
 
       - uses: actions/setup-java@v4
         with:
@@ -97,19 +107,45 @@ jobs:
         working-directory: client
         run: flutter analyze || true
 
+      - name: flutter test (античит-тесты: trace_hash, TEE-канал, трасса)
+        working-directory: client
+        run: flutter test
+
       - name: Дописать недостающие файлы Android-обёртки
         # В git не хранятся бинарники (gradle-wrapper.jar, иконки-шаблоны) —
         # flutter create добавляет их из шаблона, свои файлы не трогает.
         working-directory: client
         run: flutter create --project-name kavery_shards --org app.kavery.shards --platforms android . --suppress-analytics
 
-      - name: Собрать APK (debug, arm64; память Gradle ограничена в gradle.properties)
+      - name: Собрать APK (debug, arm64; фиксированная пилотная подпись)
         working-directory: client
         run: |
           flutter build apk --debug \
             --target-platform android-arm64 \
             --dart-define=SHARDS_URL="${{ inputs.shards_url || env.SHARDS_URL_DEFAULT }}" \
             --suppress-analytics
+
+      - name: SHA-256 сертификата подписи APK (контроль стабильности)
+        working-directory: client
+        run: |
+          # Извлечь сертификат из подписанного APK и сверить с ожидаемым.
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-debug.apk | tee /tmp/certs.txt || true
+            ACTUAL=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-debug.apk \
+              | grep -oP 'SHA-256 digest: \K[0-9a-fA-F]+' | head -1 | tr -d ':' | tr 'a-f' 'A-F')
+            echo "Ожидаемый APK_CERT_SHA256: $APK_CERT_SHA256"
+            echo "Фактический:               $ACTUAL"
+            if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$APK_CERT_SHA256" ]; then
+              echo "✗ Сертификат APK изменился! Сервер отклонит этот APK (apk_cert_mismatch)."
+              exit 1
+            fi
+            if [ -n "$ACTUAL" ]; then
+              echo "✓ Сертификат APK совпадает с пилотным"
+            fi
+          else
+            echo "⚠ apksigner не найден — сверка пропущена (но сервер всё равно проверит)"
+          fi
 
       - name: Имя артефакта + sha256
         run: |
@@ -119,8 +155,8 @@ jobs:
             echo "## APK готов ✅"
             echo ""
             echo "- Артефакт **kavery-shards-apk** внизу этой страницы (APK debug + sha256)"
-            echo "- Сборка: debug, android-arm64 (пилот; release включим после настройки подписи)"
-            echo "- Fallback-адрес сервера в сборке: \`${{ inputs.shards_url || env.SHARDS_URL_DEFAULT }}\`"
+            echo "- Сборка: debug, android-arm64, **фиксированная пилотная подпись**"
+            echo "- **APK_CERT_SHA256: \`$APK_CERT_SHA256\`** — выставьте его на сервере (env APK_CERT_SHA256), иначе регистрация/сканы/аттестации отклоняются (fail-closed, ТЗ п.2.3)"
             echo "- Реальный адрес вводится в онбординге/настройках приложения и сохраняется на устройстве"
           } >> "$GITHUB_STEP_SUMMARY"
 
