@@ -128,7 +128,9 @@ class _SigningScreenState extends State<SigningScreen> {
     _collector = collector;
     TraceResult trace;
     try {
-      trace = await collector.collect();
+      trace = await collector.collect(onProgress: (n) {
+        if (mounted) setState(() => _recordedPoints = n);
+      });
     } on TraceException catch (e) {
       _fail(_traceErrorText(e.code, e.message));
       return;
