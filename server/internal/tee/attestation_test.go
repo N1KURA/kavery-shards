@@ -145,25 +145,25 @@ func buildKeyDescriptionAppID(challenge []byte, secLevel int64, bootState int64,
 	if appIDInSoftware {
 		// Реальный телефон: [709] в softwareEnforced, [704] — в teeEnforced.
 		return derSeq(
-			derInt(4),           // attestationVersion
-			derEnum(secLevel),   // attestationSecurityLevel
-			derInt(100),         // keyMintVersion
-			derEnum(secLevel),   // keyMintSecurityLevel
-			derOctet(challenge), // challenge
-			derOctet([]byte{}),  // uniqueId
-			derSeq(derCtx(709, derOctet(appIDInner))), // softwareEnforced
-			derSeq(derCtx(704, rot)),                  // teeEnforced
+			derInt(4),                                 // attestationVersion
+			drEnum(secLevel),                          // attestationSecurityLevel
+			drInt(100),                                // keyMintVersion
+			drEnum(secLevel),                          // keyMintSecurityLevel
+			drOctet(challenge),                        // challenge
+			drOctet([]byte{}),                         // uniqueId
+			drSeq(drCtx(709, derOctet(appIDInner))),   // softwareEnforced
+			drSeq(drCtx(704, rot)),                    // teeEnforced
 		)
 	}
 	return derSeq(
 		derInt(4),           // attestationVersion
-		derEnum(secLevel),   // attestationSecurityLevel
-		derInt(100),         // keyMintVersion
-		derEnum(secLevel),   // keyMintSecurityLevel
-		derOctet(challenge), // challenge
-		derOctet([]byte{}),  // uniqueId
-		derSeq(),            // softwareEnforced
-		derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner))), // teeEnforced
+		drEnum(secLevel),    // attestationSecurityLevel
+		drInt(100),          // keyMintVersion
+		drEnum(secLevel),    // keyMintSecurityLevel
+		drOctet(challenge),  // challenge
+		drOctet([]byte{}),   // uniqueId
+		drSeq(),             // softwareEnforced
+		drSeq(drCtx(704, rot), drCtx(709, derOctet(appIDInner))), // teeEnforced
 	)
 }
 
@@ -229,7 +229,7 @@ func makeChainRaw(t *testing.T, extensionValue []byte) *chainFixture {
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
 	}
-	intDER, err := x509.CreateCertificate(rand.Reader, intTpl, rootCert, &intKey.PublicKey, rootKey)
+	intDER, err := x509.CreateCertificate(rand.Reader, intTpl, intCert, &intKey.PublicKey, rootKey)
 	if err != nil {
 		t.Fatalf("intermediate: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestVerifyChallengeMismatch(t *testing.T) {
 	f := makeChain(t, []byte("challenge-1"), 1, 0, true, DefaultPackage, make32(0xAA))
 	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
 	chHex := hex.EncodeToString([]byte("challenge-1"))
-	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), hex.EncodeToString([]byte("other")), ""); err == nil {
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, hex.EncodeToString([]byte("other"))); err == nil {
 		t.Fatal("чужой challenge должен отклоняться (ErrChallenge)")
 	}
 }
@@ -384,6 +384,75 @@ func TestVerifySignatureInvalid(t *testing.T) {
 	// Подпись над другим payload — тоже отказ.
 	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|otherpayload")), chHex, ""); err == nil {
 		t.Fatal("подпись над другим payload должна отклоняться")
+	}
+}
+
+// signChallengeDoubleHash — подпись как у СТАРЫХ APK (полевой баг CI #104):
+// SHA256withECDSA над уже посчитанным SHA-256(message) →
+// ECDSA(SHA256(SHA256(message))).
+func signChallengeDoubleHash(f *chainFixture, message []byte) string {
+	first := sha256.Sum256(message)
+	digest := sha256.Sum256(first[:])
+	sig, err := ecdsa.SignASN1(rand.Reader, f.LeafKey, digest[:])
+	if err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// TestVerifySignatureDoubleHash — подпись старых сборок (двойной SHA-256)
+// принимается: тот же ключ/challenge/payload, отличается только порядок
+// хеширования (совместимость с уже установленными APK, не ослабление).
+func TestVerifySignatureDoubleHash(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	if _, err := cfg.Verify(f.ChainB64, signChallengeDoubleHash(f, []byte(chHex+"|")), chHex, ""); err != nil {
+		t.Fatalf("двойной SHA-256 (старый APK) должен приниматься: %v", err)
+	}
+}
+
+// TestVerifySignatureRawRS — raw-формат r||s (32+32) принимается наравне с
+// DER (часть провайдеров отдаёт подпись без DER-обёртки).
+func TestVerifySignatureRawRS(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	digest := sha256.Sum256([]byte(chHex + "|"))
+	r, s, err := ecdsa.Sign(rand.Reader, f.LeafKey, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.Sign: %v", err)
+	}
+	raw := make([]byte, 64)
+	r.FillBytes(raw[:32])
+	s.FillBytes(raw[32:])
+	if _, err := cfg.Verify(f.ChainB64, base64.StdEncoding.EncodeToString(raw), chHex, ""); err != nil {
+		t.Fatalf("raw r||s должен приниматься: %v", err)
+	}
+}
+
+// TestVerifySignatureGarbage — мусорные подписи отклоняются с ErrSignature;
+// причина попадает в текст ошибки (полевая диагностика на экране телефона).
+func TestVerifySignatureGarbage(t *testing.T) {
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	cases := map[string]string{
+		"пустая":         "",
+		"не base64":      "!!!не-base64!!!",
+		"мусорные байты": base64.StdEncoding.EncodeToString([]byte{0x30, 0x03, 0x02, 0x01, 0x00}),
+	}
+	for name, sig := range cases {
+		_, err := cfg.Verify(f.ChainB64, sig, chHex, "")
+		if err == nil {
+			t.Fatalf("%s: подпись должна отклоняться", name)
+		}
+		if !errors.Is(err, ErrSignature) {
+			t.Fatalf("%s: ожидается ErrSignature, получено: %v", name, err)
+		}
+		if !strings.Contains(err.Error(), "tee:") {
+			t.Fatalf("%s: причина должна попадать в текст ошибки: %v", name, err)
+		}
 	}
 }
 

@@ -43,7 +43,7 @@ type KeyDescription struct {
 	DeviceLocked        bool
 	VerifiedBootState   int64
 	VerifiedBootKey     []byte
-	AttestationAppID    []byte // DER AttestationApplicationId
+	AttestationAppID    []byte   // DER AttestationApplicationId
 	Packages            []string
 	SignatureDigests    [][]byte // SHA-256 сертификатов подписи APK
 }
@@ -280,29 +280,51 @@ func fingerprint(pub any) string {
 	return fmt.Sprintf("%x", h)
 }
 
-// verifySignature — ECDSA/SHA-256 подпись сообщения приватным ключом из
+// Варианты принятой подписи (результат verifySignature).
+const (
+	// SigVariantStandard — ECDSA(SHA256(message)): «SHA256withECDSA» над
+	// байтами сообщения (текущий клиент, стандартная семантика).
+	SigVariantStandard = ""
+	// SigVariantDoubleHash — ECDSA(SHA256(SHA256(message))): старые APK
+	// (полевой баг CI #104: sig.update(sha256(msg)) + «SHA256withECDSA» →
+	// Keystore хешировал вход ВТОРОЙ раз). Принимается для совместимости
+	// с уже установленными сборками: тот же TEE-ключ, тот же одноразовый
+	// challenge, тот же payload — отличается только порядок хеширования,
+	// доказательство владения ключом и привязка к challenge не ослаблены.
+	SigVariantDoubleHash = "double-hash"
+)
+
+// verifySignature — ECDSA-подпись сообщения приватным ключом из
 // AndroidKeyStore; публичный ключ — листовой сертификат цепочки.
-// Keystore отдаёт DER-подпись ECDSA (asn1 INTEGER-пара).
-func verifySignature(pub any, message []byte, sigB64 string) error {
+// Keystore отдаёт DER-подпись ECDSA (asn1 INTEGER-пара); поддерживается и
+// raw-формат r||s (32+32 байта). Возвращает вариант принятой подписи
+// (SigVariantStandard / SigVariantDoubleHash) или ошибку с причиной.
+func verifySignature(pub any, message []byte, sigB64 string) (string, error) {
 	sig, err := base64.StdEncoding.DecodeString(sigB64)
 	if err != nil || len(sig) == 0 {
-		return errors.New("tee: подпись не декодируется")
+		return "", errors.New("tee: подпись не декодируется")
 	}
 	ecPub, ok := pub.(*ecdsa.PublicKey)
 	if !ok {
-		return errors.New("tee: публичный ключ не EC (ожидается EC P-256 из AndroidKeyStore)")
+		return "", errors.New("tee: публичный ключ не EC (ожидается EC P-256 из AndroidKeyStore)")
+	}
+	rawOK := func(d []byte) bool {
+		if len(sig) != 64 {
+			return false
+		}
+		r := new(big.Int).SetBytes(sig[:32])
+		s := new(big.Int).SetBytes(sig[32:])
+		return ecdsa.Verify(ecPub, d, r, s)
 	}
 	digest := sha256.Sum256(message)
-	if !ecdsa.VerifyASN1(ecPub, digest[:], sig) {
-		// Поддержать и raw-формат r||s (32+32 байта) на всякий случай:
-		if len(sig) == 64 {
-			r := new(big.Int).SetBytes(sig[:32])
-			s := new(big.Int).SetBytes(sig[32:])
-			if ecdsa.Verify(ecPub, digest[:], r, s) {
-				return nil
-			}
-		}
-		return errors.New("tee: подпись не соответствует ключу")
+	if ecdsa.VerifyASN1(ecPub, digest[:], sig) || rawOK(digest[:]) {
+		return SigVariantStandard, nil
 	}
-	return nil
+	// Двойной SHA-256 — подпись сборок с полевым багом CI #104 (см.
+	// SigVariantDoubleHash). Не ослабление: ключ/challenge/payload те же.
+	digest2 := sha256.Sum256(digest[:])
+	if ecdsa.VerifyASN1(ecPub, digest2[:], sig) || rawOK(digest2[:]) {
+		return SigVariantDoubleHash, nil
+	}
+	return "", errors.New("tee: подпись не соответствует ключу (ни SHA256(msg), ни SHA256(SHA256(msg)), DER ни raw r||s)")
 }

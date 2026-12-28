@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -214,8 +215,18 @@ func (c Config) Verify(chainB64 []string, signatureB64, challengeHex, payload st
 
 	// Подпись challenge листовым (TEE) ключом: SHA256(challenge_hex|payload).
 	msg := challengeHex + "|" + payload
-	if err := verifySignature(leaf.PublicKey, []byte(msg), signatureB64); err != nil {
-		return nil, ErrSignature
+	variant, serr := verifySignature(leaf.PublicKey, []byte(msg), signatureB64)
+	if serr != nil {
+		// Полевая диагностика: причина и длины — в лог сервера И в текст
+		// ошибки (он попадает на экран телефона): диагноз без ssh на VPS.
+		log.Printf("[tee] attestation: подпись challenge не прошла: %v (msg_len=%d, sig_b64_len=%d, key=%T)",
+			serr, len(msg), len(signatureB64), leaf.PublicKey)
+		return nil, fmt.Errorf("%w (%v)", ErrSignature, serr)
+	}
+	if variant == SigVariantDoubleHash {
+		// Подпись старой сборкой с двойным хешированием — работает, но видно
+		// в логе: после обновления APK строка должна исчезнуть.
+		log.Printf("[tee] attestation: подпись принята как двойной SHA-256 (старый APK с багом CI #104) — msg_len=%d", len(msg))
 	}
 
 	return &Result{

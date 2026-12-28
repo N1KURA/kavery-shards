@@ -20,7 +20,6 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.security.KeyPairGenerator
 import java.security.KeyStore
-import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
@@ -171,13 +170,22 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             ?: throw IllegalStateException("аттестационная цепочка пуста (TEE недоступен)")
         val certChain = certs.map { Base64.encodeToString(it.encoded, Base64.NO_WRAP) }
 
-        // Подпись SHA256(challenge_hex || "|" || payload_hash_hex) приватным
-        // TEE-ключом — сервер проверяет её листовым сертификатом цепочки.
+        // Подпись сообщения "challenge_hex|payload_hash_hex" приватным TEE-ключом
+        // — сервер проверяет её листовым сертификатом цепочки как
+        // ECDSA(SHA256(message)).
+        //
+        // ВАЖНО (полевой баг CI #104, APK #103/4de2aa0 — device_signature_invalid
+        // на живом телефоне при зелёном CI): в sig.update() уходят БАЙТЫ СООБЩЕНИЯ,
+        // а НЕ готовый SHA-256. Алгоритм «SHA256withECDSA» хеширует вход SHA-256
+        // сам ровно один раз. Раньше сюда передавали уже посчитанный digest —
+        // Keystore хешировал его ВТОРОЙ раз, подпись была
+        // ECDSA(SHA256(SHA256(message))) и сервер отвергал её всегда (серверные
+        // фикстуры подписывали одинарным хешем — тесты не ловили).
+        // Кодировка UTF-8 — ровно как []byte(msg) на Go-сервере.
         val message = "$challengeHex|$payloadHashHex"
-        val digest = MessageDigest.getInstance("SHA-256").digest(message.toByteArray(Charsets.US_ASCII))
         val sig = Signature.getInstance("SHA256withECDSA")
         sig.initSign(ks.getKey(alias, null) as PrivateKey)
-        sig.update(digest)
+        sig.update(message.toByteArray(Charsets.UTF_8))
         val signature = sig.sign()
 
         // Одноразовый ключ: сразу удаляем — приватный материал не живёт дольше подачи.
