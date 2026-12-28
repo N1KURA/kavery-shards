@@ -1,8 +1,13 @@
 // Сборщик трассы движения (ТЗ «закрыть читерство» п.5.1):
 //   • 12–20 точек (минимум сервера 10) с интервалом 250 мс, окно 2.5–5 с;
-//   • таймер идёт ВСЕГДА (даже если GPS/датчики молчат — «последняя валидная
-//     позиция» не используется более 2 точек подряд);
-//   • нет GPS >1 с — ошибка, подача не отправляется;
+//   • таймер идёт ВСЕГДА (даже если GPS/датчики молчат — точки пишутся от
+//     последней валидной позиции);
+//   • GPS-стрим не дал ни одного фикса за окно ИЛИ замолчал >3 с — ошибка
+//     gps_stale, подача не отправляется. Полевой баг APK (f78a03a): пороги
+//     «1 с / 2 точки подряд» не проходил НИ ОДИН живой телефон — чип GPS
+//     отдаёт фиксы ~1 Гц, с дистанционным фильтром паузы между событиями
+//     при ходьбе 1–1.5 с, поэтому сбор умирал на 3-й точке (gps_stale →
+//     «Нет сигнала GPS») при работающем GPS;
 //   • mock-локация/отсутствие датчиков — отмена, никакого trace_incomplete
 //     (путь к награде удалён полностью, ТЗ п.3);
 //   • каждая точка: {t_ms, lat, lng, accuracy_m, acc_m, gyro_m, mag_m,
@@ -25,9 +30,7 @@ const traceTargetPoints = 16; // цель (окно 3.75 с)
 const traceMaxPoints = 20;   // верхняя граница клиента
 const traceMinWindowMs = 2500; // минимальная длительность
 const traceMaxWindowMs = 5000; // дедлайн сбора
-const traceMaxStaleMs = 1000;  // без GPS >1 с — ошибка
-const traceMaxRepeatedFixes = 2; // последнюю валидную позицию нельзя
-                                 // использовать более 2 точек подряд
+const traceMaxStaleMs = 3000; // без свежего GPS-фикса >3 с — ошибка
 
 /// Ошибка сбора трассы (код — на экран подписания, подача НЕ отправляется).
 class TraceException implements Exception {
@@ -51,8 +54,7 @@ class SensorTraceCollector {
   SensorTraceCollector({this.startLat, this.startLng, this.startAccuracyM = 30});
 
   /// Стартовая позиция — последний фикс радара: координаты есть с первого
-  /// тика; допустимо не более [traceMaxRepeatedFixes] точек подряд без
-  /// свежего GPS-фикса (ТЗ п.5.1).
+  /// тика, но радарный фикс не заменяет свежие фиксы GPS-стрима (см. _tick).
   final double? startLat;
   final double? startLng;
   final double startAccuracyM;
@@ -69,20 +71,23 @@ class SensorTraceCollector {
   double _accuracy = 30;
   bool _hasGpsFix = false;
   DateTime? _lastFixAt;
-  int _repeatedFixes = 0; // точек подряд без нового GPS-фикса
+  int _freshFixes = 0; // фиксы, полученные от GPS-стрима за этот сбор
 
   int _accErr = 0, _gyroErr = 0, _magErr = 0;
   DateTime? _t0;
   Timer? _timer;
   Completer<TraceResult>? _done;
+  void Function(int)? _onProgress;
   StreamSubscription<Position>? _geoSub;
   StreamSubscription<AccelerometerEvent>? _accSub;
   StreamSubscription<GyroscopeEvent>? _gyroSub;
   StreamSubscription<MagnetometerEvent>? _magSub;
 
   /// Собрать трассу: завершается сама (16 точек / дедлайн 5 с) или бросает
-  /// TraceException при отсутствии GPS/датчиков.
-  Future<TraceResult> collect() {
+  /// TraceException при отсутствии GPS/датчиков. [onProgress] вызывается с
+  /// числом собранных точек на каждом тике (живой счётчик в UI).
+  Future<TraceResult> collect({void Function(int collected)? onProgress}) {
+    _onProgress = onProgress;
     _start();
     return _done!.future;
   }
@@ -108,10 +113,12 @@ class SensorTraceCollector {
 
     // GPS — источник координат.
     try {
+      // distanceFilter 0: чип GPS отдаёт ~1 Гц — с фильтром по дистанции
+      // стоящий/медленно идущий пользователь не получает событий вовсе.
       _geoSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
-          distanceFilter: 1,
+          distanceFilter: 0,
         ),
       ).listen(
         _onPosition,
@@ -172,7 +179,7 @@ class SensorTraceCollector {
     _hasGpsFix = true;
     _lastFixAt = DateTime.now();
     _lastHeading = p.heading;
-    _repeatedFixes = 0;
+    _freshFixes++;
   }
 
   void _tick() {
@@ -180,11 +187,19 @@ class SensorTraceCollector {
     final now = DateTime.now();
     final elapsedMs = now.difference(_t0!).inMilliseconds;
 
-    // Нет GPS дольше 1 с — ошибка (ТЗ п.5.1: «при отсутствии GPS >1 с —
-    // ошибка, не отправлять»). Радарный фикс (start) тоже старее 1 с, если
-    // GPS не дал свежего события.
-    if (!_hasGpsFix ||
-        (_lastFixAt != null && now.difference(_lastFixAt!).inMilliseconds > traceMaxStaleMs)) {
+    // Отказ при отсутствии свежих GPS-данных:
+    //   • ни одного фикса вообще (ни радарного, ни стримного) — сразу;
+    //   • стрим уже давал фиксы, но замолчал >3 с — отказ;
+    //   • радарный фикс есть, но стрим не дал НИ ОДНОГО свежего фикса —
+    //     отказ к концу минимального окна (ниже): трасса из одного старого
+    //     фикса не является доказательством движения.
+    if (!_hasGpsFix) {
+      _fail(TraceException('gps_stale',
+          'нет ни одного GPS-фикса — подача отменена'));
+      return;
+    }
+    final staleMs = now.difference(_lastFixAt!).inMilliseconds;
+    if (_freshFixes > 0 && staleMs > traceMaxStaleMs) {
       _fail(TraceException('gps_stale',
           'нет свежего GPS-фикса более $traceMaxStaleMs мс — подача отменена'));
       return;
@@ -203,12 +218,14 @@ class SensorTraceCollector {
       magM: _lastMag,
       headingDeg: _normalizeHeading(_lastHeading),
     ));
-    // Последнюю валидную позицию нельзя использовать более 2 точек подряд:
-    // считаем точки, пришедшие без промежуточного GPS-фикса.
-    _repeatedFixes++;
-    if (_repeatedFixes > traceMaxRepeatedFixes) {
+    _onProgress?.call(_points.length);
+
+    // Ни одного свежего фикса от GPS-стрима к концу минимального окна —
+    // трасса целиком из радарного фикса: завершать нельзя (не доказательство
+    // движения), отказ до проверки условия финиша.
+    if (_freshFixes == 0 && elapsedMs >= traceMinWindowMs) {
       _fail(TraceException('gps_stale',
-          'GPS молчит более 3 точек ($_repeatedFixes × $traceIntervalMs мс) — подача отменена'));
+          'GPS-стрим не дал ни одного фикса за окно сбора (${_points.length} точек) — подача отменена'));
       return;
     }
 
@@ -218,7 +235,7 @@ class SensorTraceCollector {
       _finish();
       return;
     }
-    // Дедлайн окна (5 с) — если точек достаточно, завершаем; иначе ошибка.
+    // Дедлайн окна (5 с): завершаем при достаточном числе точек, иначе ошибка.
     if (elapsedMs >= traceMaxWindowMs) {
       if (_points.length >= traceMinPoints) {
         _finish();
