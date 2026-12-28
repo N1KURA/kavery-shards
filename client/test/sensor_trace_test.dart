@@ -1,7 +1,7 @@
 // Тесты сборщика трассы (ТЗ п.5.1):
 //   • 12–20 точек с t_ms 0, 250, 500… (окно 2.5–5 с);
 //   • points → traceHash корректен;
-//   • нет GPS >1 с → TraceException gps_stale (подача не отправляется);
+//   • GPS без свежих фиксов → TraceException gps_stale (подача не отправляется);
 //   • координаты/heading/accuracy попадают в точки.
 import 'dart:async';
 
@@ -122,10 +122,11 @@ void main() {
     }
   });
 
-  testWidgets('GPS молчит >1 с → TraceException gps_stale, точек не хватает',
+  testWidgets('фиксов нет вовсе (без радарного) → gps_stale сразу',
       (tester) async {
     GeolocatorPlatform.instance = _SilentGeo();
-    // Без радарного фикса (startLat=null) GPS-стрим молчит → gps_stale.
+    // Без радарного фикса (startLat=null) GPS-стрим молчит → gps_stale
+    // на первом же тике: писать трассу не из чего.
     final collector = SensorTraceCollector();
     final future = collector.collect();
     // Слушатель подключаем ДО пумпов: ошибка не должна остаться без обработчика.
@@ -139,18 +140,36 @@ void main() {
     await expectation;
   });
 
-  testWidgets('радарный фикс не живёт дольше 2 точек подряд без GPS',
+  testWidgets('радарный фикс без единого свежего фикса за окно → gps_stale',
       (tester) async {
-    // Стартовая позиция от радара есть, но GPS-стрим молчит: 3+ точки подряд
-    // без свежего фикса → отказ (ТЗ п.5.1: последнюю валидную позицию нельзя
-    // использовать более 2 точек подряд).
+    // Стартовая позиция от радара есть, но GPS-стрим молчит ВСЁ окно:
+    // на дедлайне (5 с) отказ gps_stale — трасса из одного старого фикса
+    // не доказательство движения (ТЗ п.5.1).
     GeolocatorPlatform.instance = _SilentGeo();
     final collector = SensorTraceCollector(startLat: 55.75, startLng: 37.61);
     final future = collector.collect();
-    final expectation = expectLater(future, throwsA(isA<TraceException>()));
-    for (var i = 0; i < 12; i++) {
+    final expectation = expectLater(
+        future,
+        throwsA(isA<TraceException>()
+            .having((e) => e.code, 'code', 'gps_stale')));
+    // Дедлайн 5 с = 20-й тик; качаем с запасом.
+    for (var i = 0; i < 22; i++) {
       await tester.pump(const Duration(milliseconds: 250));
     }
     await expectation;
+  });
+
+  testWidgets('onProgress отдаёт растущее число точек', (tester) async {
+    GeolocatorPlatform.instance = _MockGeo();
+    final collector = SensorTraceCollector(startLat: 55.75, startLng: 37.61);
+    final progress = <int>[];
+    final future = collector.collect(onProgress: progress.add);
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    final result = await future;
+    expect(progress, isNotEmpty);
+    expect(progress.last, result.points.length);
+    expect(progress, everyElement(inInclusiveRange(1, traceMaxPoints)));
   });
 }
