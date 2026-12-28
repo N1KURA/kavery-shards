@@ -89,7 +89,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 }
 
                 override fun onCancel(args: Any?) {
-                    rotationSensor?.let { sensorManager?.unregisterListener(this@MainActivity, it) }
+                    rotationSensor?.let { sensorManager?.unregisterListener(this, it) }
                     sink = null
                 }
             }
@@ -210,8 +210,13 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     }
 
     private fun hexToBytes(hexStr: String): ByteArray {
-        val s = hexStr.trimStart('0', 'x').lowercase()
-        require(s.length % 2 == 0) { "challenge_hex: нечётная длина" }
+        // Срезаем ТОЛЬКО явный префикс «0x». Полевой баг CI #96: раньше
+        // trimStart('0', 'x') срезал все ВЕДУЩИЕ НУЛИ, а не только префикс —
+        // nonce, начинающийся с нибблы 0 (каждый 16-й challenge), терял
+        // символ → «challenge_hex: нечётная длина» при повторных попытках.
+        val s0 = hexStr.trim().lowercase()
+        val s = if (s0.startsWith("0x")) s0.substring(2) else s0
+        require(s.length % 2 == 0) { "challenge_hex: нечётная длина (${s.length} символов)" }
         val out = ByteArray(s.length / 2)
         for (i in out.indices) {
             val hi = Character.digit(s[i * 2], 16)

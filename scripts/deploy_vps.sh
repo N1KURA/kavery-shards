@@ -10,7 +10,8 @@
 #         shards, включает расширение postgis, лёгкий тюнинг под VPS 1 ГБ
 #   [5/7] пишет /opt/kavery-shards/shards.env (STORE=postgres, CACHE=redis,
 #         MIGRATE=1 — данные переживают рестарт; спавн вокруг GPS активных
-#         игроков, фиксированных координат нет, OSM — динамически Overpass)
+#         игроков, фиксированных координат нет, OSM — динамически Overpass;
+#         APK_CERT_SHA256/APK_PACKAGE — античит ТЗ п.2)
 #   [6/7] ставит systemd-юнит shards.service (0.0.0.0:8080, After=pg,redis)
 #   [7/7] проверяет баланс адреса и печатает команду пополнения (≥1 нит)
 #
@@ -21,6 +22,9 @@
 #   KAVERY_NODES=http://92.242.61.243:7000   узел Kavery для батчей
 #       (если узел на этом же VPS — быстрее http://127.0.0.1:7000)
 #   SHARDS_PORT=8080                          порт (телефон: http://IP_VPS:8080)
+#   APK_PACKAGE=app.kavery.shards.kavery_shards  ожидаемый пакет аттестации
+#       (можно несколько через запятую — allowlist)
+#   APK_CERT_SHA256=...                       SHA-256 сертификата подписи APK
 #
 # Телефон подключается по адресу: http://92.242.61.243:8080
 # ═══════════════════════════════════════════════════════════════════════════
@@ -35,12 +39,18 @@ GO_VERSION=1.22.12
 KAVERY_NODES="${KAVERY_NODES:-http://92.242.61.243:7000}"
 SHARDS_PORT="${SHARDS_PORT:-8080}"
 
+# Античит ТЗ п.2/п.2.3: ожидаемый пакет attestationApplicationId (можно
+# несколько через запятую) и SHA-256 сертификата подписи APK (fail-closed).
+# Дефолты = applicationId клиента и пилотный сертификат из CI (build-apk.yml).
+APK_PACKAGE="${APK_PACKAGE:-app.kavery.shards.kavery_shards}"
+APK_CERT_SHA256="${APK_CERT_SHA256:-C52CA13B5546EEF933621D0C1A6CD53B4EEDF61531DF89A56AEF32F9AD85CB6F}"
+
 [ "$(id -u)" = 0 ] || { echo "✗ Запускай от root: sudo ./scripts/deploy_vps.sh"; exit 1; }
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_DIR=$REPO_ROOT/server
 [ -d "$SERVER_DIR" ] || { echo "✗ Не найден $SERVER_DIR — запускай из корня репозитория"; exit 1; }
 
-# ── [1/7] Go ────────────────────────────────────────────────────────────
+# ── [1/7] Go ────────────────────────────────────────────────────────
 if ! command -v go >/dev/null 2>&1; then
   echo "[1/7] Ставлю Go $GO_VERSION…"
   ARCH=$(uname -m)
@@ -59,7 +69,7 @@ else
   export PATH=$PATH:/usr/local/go/bin
 fi
 
-# ── [2/7] Сборка ────────────────────────────────────────────────────────
+# ── [2/7] Сборка ────────────────────────────────────────────────────
 echo "[2/7] Собираю сервер Shards…"
 mkdir -p "$APP_DIR"
 (cd "$SERVER_DIR" \
@@ -67,7 +77,7 @@ mkdir -p "$APP_DIR"
   && go build -o "$APP_DIR/kavery-keygen" ./cmd/kavery-keygen)
 echo "      бинарники: $APP_DIR/shards, $APP_DIR/kavery-keygen"
 
-# ── [3/7] Ключ сервера Shards (НЕ валидаторский, ТЗ 11.2) ───────────────
+# ── [3/7] Ключ сервера Shards (НЕ валидаторский, ТЗ 11.2) ───────────
 FRESH_KEY=0
 if [ ! -s "$KEY_FILE" ]; then
   echo "[3/7] Генерирую ключ сервера Shards…"
@@ -122,7 +132,7 @@ systemctl restart postgresql 2>/dev/null || true
 sed -i 's/^# *maxmemory <bytes>/maxmemory 64mb/; s/^# *maxmemory-policy noeviction/maxmemory-policy allkeys-lru/' /etc/redis/redis.conf 2>/dev/null || true
 systemctl restart redis-server 2>/dev/null || true
 
-# ── [5/7] env-файл ──────────────────────────────────────────────────────
+# ── [5/7] env-файл ──────────────────────────────────────────────────
 if [ ! -s "$ENV_FILE" ]; then
   echo "[5/7] Пишу $ENV_FILE…"
   JWT=$(head -c 32 /dev/urandom | base64 | tr -d '+/=')
@@ -141,14 +151,22 @@ JWT_SECRET=$JWT
 SERVER_KEY_HEX=$KEY
 KAVERY_NODES=$KAVERY_NODES
 BATCH_INTERVAL=1m
+# Античит (ТЗ п.2/п.2.3): сертификат подписи APK (fail-closed) + allowlist
+# пакетов attestationApplicationId (через запятую; дефолт = applicationId).
+APK_CERT_SHA256=$APK_CERT_SHA256
+APK_PACKAGE=$APK_PACKAGE
 EOF
   chmod 600 "$ENV_FILE"
 else
-  echo "[5/7] $ENV_FILE уже есть — обновляю только SERVER_KEY_HEX"
+  echo "[5/7] $ENV_FILE уже есть — обновляю SERVER_KEY_HEX, дополняю APK_CERT_SHA256/APK_PACKAGE"
   sed -i "s/^SERVER_KEY_HEX=.*/SERVER_KEY_HEX=$KEY/" "$ENV_FILE"
+  # Античит-ключи добавляются, если отсутствуют; существующие значения
+  # НЕ перетираются (что выставил оператор — то и остаётся).
+  grep -q '^APK_CERT_SHA256=' "$ENV_FILE" || echo "APK_CERT_SHA256=$APK_CERT_SHA256" >> "$ENV_FILE"
+  grep -q '^APK_PACKAGE=' "$ENV_FILE" || echo "APK_PACKAGE=$APK_PACKAGE" >> "$ENV_FILE"
 fi
 
-# ── [6/7] systemd ───────────────────────────────────────────────────────
+# ── [6/7] systemd ───────────────────────────────────────────────────
 echo "[6/7] Ставлю systemd-юнит и запускаю…"
 cat > "/etc/systemd/system/$SERVICE" <<EOF
 [Unit]
@@ -173,7 +191,7 @@ systemctl enable --now "$SERVICE" >/dev/null 2>&1
 sleep 2
 systemctl --no-pager -l status "$SERVICE" | head -12 || true
 
-# ── [7/7] Баланс + инструкция пополнения ────────────────────────────────
+# ── [7/7] Баланс + инструкция пополнения ────────────────────────────
 # Правило узла Kavery: сумма перевода > 0. Батч = самоперевод сервера
 # amount=1 нит, fee=0 → баланс адреса должен быть ≥ 1 нит.
 BAL=$(curl -sS -m 10 "${KAVERY_NODES}/api/address/${ADDR}" 2>/dev/null | \
@@ -186,6 +204,8 @@ echo "Адрес сервера Shards:  $ADDR"
 echo "Баланс:                $BAL нит $( [ "$BAL" -ge 1 ] && echo '(пополнен — батчи пойдут)' || echo '(НУЖНО ПОПОЛНИТЬ!)')"
 echo "Сервер:                http://0.0.0.0:$SHARDS_PORT (systemd: $SERVICE)"
 echo "Телефон подключается:  http://$(curl -sS -m 5 ifconfig.me 2>/dev/null || echo '<IP_VPS>'):$SHARDS_PORT"
+echo "Ожидаемый пакет:       $APK_PACKAGE (env APK_PACKAGE, можно несколько через запятую)"
+echo "APK_CERT_SHA256:       $APK_CERT_SHA256"
 echo ""
 if [ "$BAL" -lt 1 ]; then
   echo "ПОПОЛНИ адрес на 1+ нит с существующего аккаунта (родной CLI узла):"

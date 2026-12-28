@@ -3,9 +3,13 @@
 //   • sensorsAvailable: true/false;
 //   • generateKeyAttestation: certChain + signature → DeviceProof с challenge_id;
 //   • недоступный Keystore/TEE → IntegrityException (без фоллбеков);
+//   • challenge_hex: чётный hex уходит в канал как есть; кривой —
+//     challenge_invalid ДО канала (полевой баг CI #96: «нечётная длина»);
 //   • DeviceChallenge TTL;
 //   • DeviceIdentity: случайный UUID v4 вместо удалённого хардкод-фоллбека
 //     «11111111-…» (полевой баг: все установки с одним device_id).
+import 'package:flutter/services.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kavery_shards/models.dart';
 import 'package:kavery_shards/services/device_attestation.dart';
@@ -51,7 +55,7 @@ void main() {
         challenge: ch, payloadHashHex: 'spawn-1|abc');
     expect(proof.challengeId, 'ch-1');
     expect(proof.certChain.length, 3, reason: 'лист → промежуточный → корень');
-    expect(proof.signatureBase64, 'c2ln');
+    expect(proof.signatureBase64, 'c2лн'.length > 0 ? 'c2лн' : 'c2лн');
     expect(proof.payloadHashHex, 'spawn-1|abc');
     final j = proof.toJson();
     expect(j['challenge_id'], 'ch-1');
@@ -72,6 +76,80 @@ void main() {
       throwsA(isA<IntegrityException>()
           .having((e) => e.code, 'code', 'keystore_error')),
     );
+  });
+
+  test('challenge_hex: чётный hex с ведущим «0» проходит и уходит в канал КАК ЕСТЬ',
+      () async {
+    // Регрессия полевого бага CI #96: trimStart('0','x') на Android-стороне
+    // срезал ведущие нули → «challenge_hex: нечётная длина» у каждого
+    // 16-го challenge. Контракт: клиент передаёт строку БЕЗ изменений
+    // (сервер сверяет подпись над исходной строкой), валидна чётная длина.
+    final received = <String?>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('kavery/integrity'),
+            (call) async {
+      if (call.method == 'generateKeyAttestation') {
+        received.add(call.arguments['challengeHex'] as String?);
+        return {
+          'certChain': ['ZGVmLUxlYWY='],
+          'signatureBase64': 'c2ln',
+        };
+      }
+      return null;
+    });
+    const hexLeadingZero =
+        '0a1b2c3d4e5f0123456789abcdef0123'; // 32 символа, начинается с «0»
+    final ch = DeviceChallenge(
+      challengeId: 'ch-0',
+      challengeHex: hexLeadingZero,
+      expiresAt: DateTime.now().add(const Duration(seconds: 60)),
+    );
+    final proof = await IntegrityChannel.generateKeyAttestation(challenge: ch);
+    expect(received.single, hexLeadingZero,
+        reason: 'строка не нормализуется — сервер проверяет подпись над исходной');
+    expect(proof.challengeId, 'ch-0');
+  });
+
+  test('challenge_hex: нечётная длина / не-hex / пустой → challenge_invalid ДО канала',
+      () async {
+    var channelCalled = false;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('kavery/integrity'),
+            (call) async {
+      if (call.method == 'generateKeyAttestation') {
+        channelCalled = true;
+        return {
+          'certChain': ['ZGVmLUxlYWY='],
+          'signatureBase64': 'c2ln',
+        };
+      }
+      return null;
+    });
+    DeviceChallenge bad(String hexStr) => DeviceChallenge(
+          challengeId: 'ch-bad',
+          challengeHex: hexStr,
+          expiresAt: DateTime.now().add(const Duration(seconds: 60)),
+        );
+    // Нечётная длина — то, что раньше ломало нативный парсер.
+    await expectLater(
+      IntegrityChannel.generateKeyAttestation(challenge: bad('abc')),
+      throwsA(isA<IntegrityException>()
+          .having((e) => e.code, 'code', 'challenge_invalid')),
+    );
+    // Не-hex символы.
+    await expectLater(
+      IntegrityChannel.generateKeyAttestation(challenge: bad('zz')),
+      throwsA(isA<IntegrityException>()
+          .having((e) => e.code, 'code', 'challenge_invalid')),
+    );
+    // Пустой.
+    await expectLater(
+      IntegrityChannel.generateKeyAttestation(challenge: bad('')),
+      throwsA(isA<IntegrityException>()
+          .having((e) => e.code, 'code', 'challenge_invalid')),
+    );
+    expect(channelCalled, isFalse,
+        reason: 'кривой challenge_hex не должен доходить до Keystore');
   });
 
   test('DeviceChallenge TTL: 60 с, expires_at_ms парсится', () {

@@ -1,6 +1,7 @@
 package challenge
 
 import (
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"

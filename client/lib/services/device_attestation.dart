@@ -25,6 +25,24 @@ class IntegrityException implements Exception {
   String toString() => '$code: $message';
 }
 
+/// Контракт challenge_hex (ТЗ п.2.1): чётная длина, только hex-символы,
+/// опциональный префикс «0x». Пустая строка невалидна.
+///
+/// Сервер выдаёт hex.EncodeToString(16 случайных байт) = 32 символа lowercase
+/// hex. Проверка ДО нативного канала: кривой challenge не доходит до Keystore,
+/// ошибка понятная (challenge_invalid), а не «нечётная длина» из Kotlin
+/// (полевой баг CI #96: парсер с trimStart('0','x') ломался на nonce,
+/// начинающемся с нибблы 0).
+void validateChallengeHex(String challengeHex) {
+  var s = challengeHex.trim();
+  if (s.startsWith('0x') || s.startsWith('0X')) s = s.substring(2);
+  final ok = s.isNotEmpty && s.length % 2 == 0 && RegExp(r'^[0-9a-fA-F]+$').hasMatch(s);
+  if (!ok) {
+    throw IntegrityException('challenge_invalid',
+        'challenge_hex: ожидается чётный hex (16 байт = 32 символа), получено ${s.length} симв.');
+  }
+}
+
 /// Метод-канал честности устройства.
 class IntegrityChannel {
   static const MethodChannel _channel = MethodChannel('kavery/integrity');
@@ -59,6 +77,10 @@ class IntegrityChannel {
     required DeviceChallenge challenge,
     String payloadHashHex = '',
   }) async {
+    // Fail-fast до канала: чётный hex — контракт сервера. Строка уходит в
+    // канал КАК ЕСТЬ (без нормализации): сервер сверяет подпись над
+    // исходной строкой challenge_hex.
+    validateChallengeHex(challenge.challengeHex);
     try {
       final out = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'generateKeyAttestation',
