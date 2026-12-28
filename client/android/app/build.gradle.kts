@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -13,14 +15,14 @@ plugins {
 // при конфигурации (пилотный ключ не секретен: персональные осколки
 // защищены TEE-аттестацией устройства, а не подписью APK в отрыве).
 // Для прод-релиза замените на секретный keystore в CI-секретах.
-val pilotB64 = rootProject.file("android/pilot.p12.b64")
-val pilotKeystoreFile = rootProject.file("android/pilot.p12")
+val pilotB64 = rootProject.file("pilot.p12.b64")
+val pilotKeystoreFile = rootProject.file("pilot.p12")
 val pilotKeystorePassword = "kavery-pilot-2026"
 
 // Декодировать pilot.p12.b64 → pilot.p12 до конфигурации подписи
 // (файл генерируется, в git не попадает — см. client/android/.gitignore).
 if (!pilotKeystoreFile.exists() && pilotB64.exists()) {
-    val bytes = java.util.Base64.getMimeDecoder()
+    val bytes = Base64.getMimeDecoder()
         .decode(pilotB64.readText().replace("\\s".toRegex(), ""))
     pilotKeystoreFile.writeBytes(bytes)
 }
