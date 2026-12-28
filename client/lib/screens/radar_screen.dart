@@ -239,17 +239,21 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
     // 1) mock-локация — не сканируем (ТЗ п.3.1).
     final mock = await IntegrityChannel.checkMockLocation();
     if (mock.mock) {
-      throw ApiException(403, 'Обнаружена подмена геолокации — скан запрещён '
+      throw ApiException(
+          403,
+          'Обнаружена подмена геолокации — скан запрещён '
           '(${mock.sources.join(", ")})',
           code: 'mock_location');
     }
     // 2) одноразовый challenge (kind=device_proof, привязан к пользователю).
     final challenge = await api.deviceChallenge(kind: 'device_proof');
     if (challenge.ttlSeconds <= 0) {
-      throw ApiException(403, 'Challenge истёк — попробуйте снова', code: 'challenge_expired');
+      throw ApiException(403, 'Challenge истёк — попробуйте снова',
+          code: 'challenge_expired');
     }
     // 3) TEE-ключ под challenge (без TEE — ошибка, скан не отправляется).
-    final proof = await IntegrityChannel.generateKeyAttestation(challenge: challenge);
+    final proof =
+        await IntegrityChannel.generateKeyAttestation(challenge: challenge);
     // 4) скан с точной локацией и device_proof (сервер сам выбирает точку
     // спавна в кольце 150–500 м — клиент координаты спавна не задаёт).
     return api.scan(
@@ -318,112 +322,119 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: Center(
-              // Размер радара — от актуального пространства экрана
-              // (portrait/landscape, ТЗ «учёт поворота экрана»).
-              child: LayoutBuilder(builder: (context, box) {
-                final d = ((math.min(box.maxWidth, box.maxHeight) - 24)
-                        .clamp(220.0, 380.0))
-                    .toDouble();
-                return StreamBuilder<CompassReading?>(
-                  stream: CompassService.instance.azimuthStream,
-                  initialData: _compass,
-                  builder: (context, snap) {
-                    _compass = snap.data;
-                    final mode = RadarGeometry.modeFor(_compass);
-                    // «Вперёд» экрана: только при достоверном компасе.
-                    final heading = (_compass != null && _compass!.ok)
-                        ? RadarGeometry.forwardDeg(_compass!, _rotation)
-                        : null;
-                    return CustomPaint(
-                      size: Size(d, d),
-                      painter: _RadarPainter(
-                        mode: mode,
-                        heading: heading,
-                        bearing: bearing,
-                        distance: distance,
-                      ),
-                      child: SizedBox(width: d, height: d),
-                    );
-                  },
-                );
-              }),
-            ),
-          ),
-          if (sp != null) ...[
-            Text(distance == null
-                ? 'Определяем позицию…'
-                : '${distance.toStringAsFixed(0)} м · ${warm ? "тепло" : "холодно"}'),
-            Text(
-                'TTL: ${sp.ttlSeconds} с · награда: ${(sp.reward / 1e6).toStringAsFixed(1)} монет'),
-            // Предупреждение при приближении к дороге (ТЗ 4.3) — упрощённый
-            // MVP-модификатор: дистанция до спавна <20 м и спавн у дороги.
-            if (distance != null && distance < 20)
-              const Text('Подойди к точке и подпиши аттестацию места',
-                  style: TextStyle(color: Colors.amberAccent)),
-          ] else
-            const Text('Осколков рядом нет — сканируем зону…'),
-          // Fallback north-up: предупреждение (ТЗ), без хаотичного вращения.
-          if (_compass == null || !_compass!.ok)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                _compassProblemText,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
+      // SafeArea: на Android 15+ (targetSdk 35, edge-to-edge) жестовая
+      // панель рисуется ПОВЕРХ контента — без неё нижняя кнопка «Подписать/
+      // Подойти ближе» уходит под системную панель (полевой скрин).
+      body: SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            Expanded(
+              child: Center(
+                // Размер радара — от актуального пространства экрана
+                // (portrait/landscape, ТЗ «учёт поворота экрана»).
+                child: LayoutBuilder(builder: (context, box) {
+                  final d = ((math.min(box.maxWidth, box.maxHeight) - 24)
+                          .clamp(220.0, 380.0))
+                      .toDouble();
+                  return StreamBuilder<CompassReading?>(
+                    stream: CompassService.instance.azimuthStream,
+                    initialData: _compass,
+                    builder: (context, snap) {
+                      _compass = snap.data;
+                      final mode = RadarGeometry.modeFor(_compass);
+                      // «Вперёд» экрана: только при достоверном компасе.
+                      final heading = (_compass != null && _compass!.ok)
+                          ? RadarGeometry.forwardDeg(_compass!, _rotation)
+                          : null;
+                      return CustomPaint(
+                        size: Size(d, d),
+                        painter: _RadarPainter(
+                          mode: mode,
+                          heading: heading,
+                          bearing: bearing,
+                          distance: distance,
+                        ),
+                        child: SizedBox(width: d, height: d),
+                      );
+                    },
+                  );
+                }),
               ),
             ),
-          // Нет разрешения на геолокацию — скан не запустится: подсказка
-          // прямо на радаре (онбординг для этого не обязателен).
-          if (_permission != null &&
-              _permission != LocationPermission.whileInUse &&
-              _permission != LocationPermission.always)
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                'Геолокация не разрешена — скан не запустится. '
-                'Дайте доступ или откройте «Инструкция».',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.amberAccent, fontSize: 12),
-              ),
-            ),
-          if (status.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(status,
+            if (sp != null) ...[
+              Text(distance == null
+                  ? 'Определяем позицию…'
+                  : '${distance.toStringAsFixed(0)} м · ${warm ? "тепло" : "холодно"}'),
+              Text(
+                  'TTL: ${sp.ttlSeconds} с · награда: ${(sp.reward / 1e6).toStringAsFixed(1)} монет'),
+              // Предупреждение при приближении к дороге (ТЗ 4.3) — упрощённый
+              // MVP-модификатор: дистанция до спавна <20 м и спавн у дороги.
+              if (distance != null && distance < 20)
+                const Text('Подойди к точке и подпиши аттестацию места',
+                    style: TextStyle(color: Colors.amberAccent)),
+            ] else
+              const Text('Осколков рядом нет — сканируем зону…'),
+            // Fallback north-up: предупреждение (ТЗ), без хаотичного вращения.
+            if (_compass == null || !_compass!.ok)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  _compassProblemText,
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                      color: hasProblem ? Colors.redAccent : Colors.white54,
-                      fontSize: 12)),
-            ),
-          if (hasProblem)
+                  style:
+                      const TextStyle(color: Colors.amberAccent, fontSize: 12),
+                ),
+              ),
+            // Нет разрешения на геолокацию — скан не запустится: подсказка
+            // прямо на радаре (онбординг для этого не обязателен).
+            if (_permission != null &&
+                _permission != LocationPermission.whileInUse &&
+                _permission != LocationPermission.always)
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  'Геолокация не разрешена — скан не запустится. '
+                  'Дайте доступ или откройте «Инструкция».',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.amberAccent, fontSize: 12),
+                ),
+              ),
+            if (status.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(status,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color: hasProblem ? Colors.redAccent : Colors.white54,
+                        fontSize: 12)),
+              ),
+            if (hasProblem)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: OutlinedButton.icon(
+                  onPressed: _retry,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Повторить'),
+                ),
+              ),
             Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: OutlinedButton.icon(
-                onPressed: _retry,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Повторить'),
+              padding: const EdgeInsets.all(24),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: (canSign && sp != null)
+                      ? () => Navigator.of(context).push(MaterialPageRoute(
+                          builder: (_) =>
+                              SigningScreen(spawn: sp, myPosition: _me)))
+                      : null,
+                  icon: const Icon(Icons.approval),
+                  label: Text(canSign ? 'Подписать' : 'Подойти ближе (<30 м)'),
+                ),
               ),
             ),
-          Padding(
-            padding: const EdgeInsets.all(24),
-            child: SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: (canSign && sp != null)
-                    ? () => Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) =>
-                            SigningScreen(spawn: sp, myPosition: _me)))
-                    : null,
-                icon: const Icon(Icons.approval),
-                label: Text(canSign ? 'Подписать' : 'Подойти ближе (<30 м)'),
-              ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
