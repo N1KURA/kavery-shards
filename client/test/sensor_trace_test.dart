@@ -143,8 +143,8 @@ void main() {
   testWidgets('радарный фикс без единого свежего фикса за окно → gps_stale',
       (tester) async {
     // Стартовая позиция от радара есть, но GPS-стрим молчит ВСЁ окно:
-    // на дедлайне (5 с) отказ gps_stale — трасса из одного старого фикса
-    // не доказательство движения (ТЗ п.5.1).
+    // к концу минимального окна (2.5–3 с) отказ gps_stale — трасса из одного
+    // старого фикса не доказательство движения (ТЗ п.5.1).
     GeolocatorPlatform.instance = _SilentGeo();
     final collector = SensorTraceCollector(startLat: 55.75, startLng: 37.61);
     final future = collector.collect();
@@ -152,7 +152,7 @@ void main() {
         future,
         throwsA(isA<TraceException>()
             .having((e) => e.code, 'code', 'gps_stale')));
-    // Дедлайн 5 с = 20-й тик; качаем с запасом.
+    // Отказ на 11–12-м тике (конец минимального окна); качаем с запасом.
     for (var i = 0; i < 22; i++) {
       await tester.pump(const Duration(milliseconds: 250));
     }
