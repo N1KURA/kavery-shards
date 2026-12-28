@@ -145,14 +145,14 @@ func buildKeyDescriptionAppID(challenge []byte, secLevel int64, bootState int64,
 	if appIDInSoftware {
 		// Реальный телефон: [709] в softwareEnforced, [704] — в teeEnforced.
 		return derSeq(
-			derInt(4),                                 // attestationVersion
-			drEnum(secLevel),                          // attestationSecurityLevel
-			drInt(100),                                // keyMintVersion
-			drEnum(secLevel),                          // keyMintSecurityLevel
-			drOctet(challenge),                        // challenge
-			drOctet([]byte{}),                         // uniqueId
-			drSeq(drCtx(709, derOctet(appIDInner))),   // softwareEnforced
-			drSeq(drCtx(704, rot)),                    // teeEnforced
+			derInt(4),           // attestationVersion
+			drEnum(secLevel),    // attestationSecurityLevel
+			drInt(100),          // keyMintVersion
+			drEnum(secLevel),    // keyMintSecurityLevel
+			drOctet(challenge),  // challenge
+			drOctet([]byte{}),   // uniqueId
+			drSeq(drCtx(709, derOctet(appIDInner))), // softwareEnforced
+			drSeq(drCtx(704, rot)),                  // teeEnforced
 		)
 	}
 	return derSeq(
@@ -229,7 +229,7 @@ func makeChainRaw(t *testing.T, extensionValue []byte) *chainFixture {
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
 	}
-	intDER, err := x509.CreateCertificate(rand.Reader, intTpl, intCert, &intKey.PublicKey, rootKey)
+	intDER, err := x509.CreateCertificate(rand.Reader, intTpl, rootCert, &intKey.PublicKey, rootKey)
 	if err != nil {
 		t.Fatalf("intermediate: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestVerifyChallengeMismatch(t *testing.T) {
 	f := makeChain(t, []byte("challenge-1"), 1, 0, true, DefaultPackage, make32(0xAA))
 	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
 	chHex := hex.EncodeToString([]byte("challenge-1"))
-	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, hex.EncodeToString([]byte("other"))); err == nil {
+	if _, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), hex.EncodeToString([]byte("other")), ""); err == nil {
 		t.Fatal("чужой challenge должен отклоняться (ErrChallenge)")
 	}
 }

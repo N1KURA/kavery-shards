@@ -43,7 +43,7 @@ type KeyDescription struct {
 	DeviceLocked        bool
 	VerifiedBootState   int64
 	VerifiedBootKey     []byte
-	AttestationAppID    []byte   // DER AttestationApplicationId
+	AttestationAppID    []byte // DER AttestationApplicationId
 	Packages            []string
 	SignatureDigests    [][]byte // SHA-256 сертификатов подписи APK
 }
