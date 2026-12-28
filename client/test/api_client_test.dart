@@ -106,7 +106,9 @@ void main() {
     expect(reg.headers.containsKey('Authorization'), isFalse,
         reason: 'bare-запрос: без Authorization');
     final regBody = jsonDecode(reg.body) as Map<String, dynamic>;
-    expect(regBody['device_id'], DeviceIdentity.defaultDeviceId);
+    expect(DeviceIdentity.isValidUUIDv4(regBody['device_id'] as String),
+        isTrue,
+        reason: 'device_id — случайный UUID v4 (хардкод-фоллбек удалён)');
     final att = regBody['device_attestation'] as Map<String, dynamic>;
     expect(att['challenge_id'], testChallengeId);
     expect((att['cert_chain'] as List).length, 3);
@@ -303,18 +305,23 @@ void main() {
     );
   });
 
-  test('device_id: дефолт — валидный UUID v4, стабилен между вызовами', () async {
+  test('device_id: случайный UUID v4, стабилен между вызовами', () async {
     final identity = DeviceIdentity();
     final id = await identity.deviceId;
-    expect(id, DeviceIdentity.defaultDeviceId);
-    expect(DeviceIdentity.isValidUUIDv4(id), isTrue);
+    expect(DeviceIdentity.isValidUUIDv4(id), isTrue,
+        reason: 'свежая установка получает случайный UUID v4');
+    expect(id, isNot(DeviceIdentity.legacyDefaultDeviceId),
+        reason: 'хардкод-фоллбек «11111111-…» удалён');
     expect(await TokenStore.read('shards.device_id'), id);
     expect(await identity.deviceId, id);
     await TokenStore.write('shards.device_id',
         '9f8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d');
     expect(await identity.deviceId, '9f8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d');
     await TokenStore.write('shards.device_id', 'not-a-uuid');
-    expect(await identity.deviceId, DeviceIdentity.defaultDeviceId);
+    final regenerated = await identity.deviceId;
+    expect(DeviceIdentity.isValidUUIDv4(regenerated), isTrue,
+        reason: 'битое значение заменяется новым случайным UUID v4');
+    expect(regenerated, isNot(DeviceIdentity.legacyDefaultDeviceId));
   });
 
   test('фоллбек-аттестации больше НЕТ: без TEE регистрация не отправляется',
@@ -336,7 +343,7 @@ void main() {
     final api = await freshApiClient(fake);
 
     await expectLater(
-      api.register(DeviceIdentity.defaultDeviceId),
+      api.register('9f8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d'),
       throwsA(isA<IntegrityException>()),
     );
     expect(registerHits, 0,
