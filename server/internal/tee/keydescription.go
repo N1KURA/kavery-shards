@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 )
 
@@ -105,16 +107,32 @@ func parseKeyDescription(leaf *x509.Certificate) (*KeyDescription, error) {
 		}
 		// [709] attestationApplicationId (EXPLICIT OCTET STRING); совместимость
 		// со старыми цепочками: [601] applicationId — то же содержимое.
-		// Ищем в ОБОИХ списках авторизаций (см. findAuthorizationTag: на
-		// реальных устройствах [709] — в softwareEnforced, полевой баг CI #96).
-		appID := findAuthorizationTag(software, teeList, 709)
+		// Ищем в ОБОИХ списках авторизаций (findAuthorizationTagLoc: реальное
+		// размещение [709] различается между устройствами/версиями KeyMint).
+		appID, appIDWhere := findAuthorizationTagLoc(software, teeList, 709)
+		appIDTag := "709"
 		if appID == nil {
-			appID = findAuthorizationTag(software, teeList, 601)
+			appID, appIDWhere = findAuthorizationTagLoc(software, teeList, 601)
+			appIDTag = "601"
 		}
-		if appID != nil {
-			if inner := appID.firstChild(); inner != nil {
-				kd.AttestationAppID = inner.value
-				parseAttestationAppID(kd, inner.value)
+		if appID == nil {
+			log.Printf("[tee] attestation: теги 709/601 не найдены ни в softwareEnforced, ни в teeEnforced — пакеты из аттестации недоступны")
+		} else {
+			// Обёртка тега: EXPLICIT OCTET STRING (стандарт KeyMint), implicit
+			// primitive или EXPLICIT SEQUENCE — принимаем все формы
+			// (attestationAppIDBytes); DER внутри OCTET STRING — сам
+			// AttestationApplicationId.
+			aidDER := attestationAppIDBytes(appID)
+			kd.AttestationAppID = aidDER
+			if aid, _, aerr := parseDER(aidDER); aerr == nil {
+				parseAttestationAppID(kd, aid)
+			}
+			// Полевой диагноз (CI #103: Packages=[] на живом телефоне):
+			// если пакет не распознан — сырой hex тега 709 в лог сервера
+			// для разбора кодировки конкретного устройства.
+			if len(kd.Packages) == 0 {
+				log.Printf("[tee] attestation: [%s] (%s) найден, но пакеты не распознаны — raw hex: %s; aid_der hex: %s",
+					appIDTag, appIDWhere, hex.EncodeToString(appID.value), hex.EncodeToString(aidDER))
 			}
 		}
 		return kd, nil
@@ -122,31 +140,118 @@ func parseKeyDescription(leaf *x509.Certificate) (*KeyDescription, error) {
 	return nil, errors.New("tee: расширение Key Attestation не найдено")
 }
 
-// parseAttestationAppID — DER AttestationApplicationId: SEQUENCE из
-// SET OF AttestationPackageInfo {UTF8String package, INTEGER version} и
-// SET OF OCTET STRING (digests) либо SET OF SignatureReceipt (digest).
-// Форматы различаются между версиями KeyMint — берём всё, что похоже
-// на имя пакета и на 32-байтный digest.
-func parseAttestationAppID(kd *KeyDescription, der []byte) {
-	root, _, err := parseDER(der)
-	if err != nil {
+// parseAttestationAppID — DER AttestationApplicationId строго по
+// ASN.1-модуле KeyMint/Keymaster:
+//
+//	AttestationApplicationId ::= SEQUENCE {
+//	    package_infos      SET OF AttestationPackageInfo,
+//	    signature_digests  SET OF OCTET_STRING,
+//	}
+//	AttestationPackageInfo ::= SEQUENCE {
+//	    package_name  OCTET_STRING,   -- тег 4, НЕ UTF8String!
+//	    version       INTEGER,
+//	}
+//
+// Полевой баг CI #103 (APK #103, 4de2aa0): package_name кодируется
+// OCTET_STRING (тег 4); старый парсер собирал имена только из UTF8String
+// (тег 12), а OCTET_STRING трактовал как digest только при ровно 32 байтах
+// — имя пакета выпадало, на живом телефоне Packages был пуст →
+// 403 apk_package_mismatch «в аттестации устройства: []».
+// Разбор структурный: имя пакета любой длины попадает в Packages и никогда
+// не путается с digest'ами (digest — только примитивы-прямые дети SET'ов).
+// Толерантность: UTF8String/PrintableString/IA5String в package_name,
+// порядок package_infos/signature_digests не фиксируется; при нестандартной
+// кодировке — fallback на печатные строки поддерева.
+func parseAttestationAppID(kd *KeyDescription, root *derNode) {
+	if root == nil {
 		return
 	}
+	// 1) package_infos: SEQUENCE с примитивом «имя пакета» (+ INTEGER-версия
+	//    по модуле). Имя принимаем из OCTET_STRING (стандарт Keystore) или
+	//    из строковых типов старых/экзотических кодировщиков; без версии в
+	//    SEQUENCE принимаем только печатное имя (чтобы 32-байтовые digest'ы
+	//    из SEQUENCE OF OCTET_STRING не становились «пакетами»).
 	root.walk(func(n *derNode) {
-		if n.class != classUniversal || n.constructed {
+		if !n.constructed || n.class != classUniversal || n.tag != 16 {
 			return
 		}
-		switch n.tag {
-		case 12: // UTF8String — имя пакета
-			if len(n.value) > 0 && len(n.value) < 256 {
-				kd.Packages = append(kd.Packages, string(n.value))
+		var name []byte
+		hasVersion := false
+		for _, f := range n.children {
+			if f.class != classUniversal || f.constructed {
+				continue
 			}
-		case 4: // OCTET STRING — кандидат в digest подписи APK (SHA-256 = 32 байта)
-			if len(n.value) == 32 {
-				kd.SignatureDigests = append(kd.SignatureDigests, n.value)
+			switch f.tag {
+			case 4, 12, 19, 22: // OCTET_STRING / UTF8String / PrintableString / IA5String
+				if len(name) == 0 && len(f.value) > 0 && len(f.value) <= 255 {
+					name = f.value
+				}
+			case 2: // INTEGER version
+				hasVersion = true
+			}
+		}
+		if len(name) > 0 && (hasVersion || isPrintableASCII(name)) {
+			kd.Packages = append(kd.Packages, string(name))
+		}
+	})
+	// 2) signature_digests: OCTET_STRING'ы — примитивы-ПРЯМЫЕ дети SET'ов
+	//    (внутри AttestationPackageInfo OCTET_STRING — имя, не digest).
+	root.walk(func(n *derNode) {
+		if !n.constructed || n.class != classUniversal || n.tag != 17 {
+			return
+		}
+		for _, it := range n.children {
+			if it.class == classUniversal && !it.constructed && it.tag == 4 {
+				kd.SignatureDigests = append(kd.SignatureDigests, it.value)
 			}
 		}
 	})
+	// 3) Fallback для нестандартных кодировок (структурный разбор имён не
+	//    нашёл): печатные строки из OCTET/UTF8/Printable/IA5-примитивов —
+	//    кандидаты в пакеты; 32 случайных байта digest'а печатными не бывают.
+	if len(kd.Packages) == 0 {
+		root.walk(func(n *derNode) {
+			if n.class != classUniversal || n.constructed {
+				return
+			}
+			if (n.tag == 4 || n.tag == 12 || n.tag == 19 || n.tag == 22) &&
+				len(n.value) > 0 && len(n.value) <= 255 && isPrintableASCII(n.value) {
+				kd.Packages = append(kd.Packages, string(n.value))
+			}
+		})
+	}
+}
+
+// attestationAppIDBytes — извлечь DER AttestationApplicationId из узла
+// контекстного тега [709]/[601]. Спецификация KeyMint: [709] EXPLICIT OCTET
+// STRING (DER AttestationApplicationId внутри OCTET STRING). Терпимость:
+// implicit primitive (значение узла — DER напрямую) и нестандартная
+// EXPLICIT SEQUENCE (узел-обёртка уже содержит SEQUENCE).
+func attestationAppIDBytes(node *derNode) []byte {
+	if node == nil {
+		return nil
+	}
+	if !node.constructed {
+		return node.value // implicit [709]: содержимое узла — DER
+	}
+	inner := node.firstChild()
+	if inner == nil {
+		return nil
+	}
+	if inner.class == classUniversal && inner.constructed && inner.tag == 16 {
+		return derTLVBytes(0x30, inner.value) // EXPLICIT SEQUENCE — пересобрать TLV
+	}
+	return inner.value // EXPLICIT OCTET STRING: содержимое — DER
+}
+
+// isPrintableASCII — печатный ASCII (имена пакетов Android: [A-Za-z0-9._]).
+func isPrintableASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7E {
+			return false
+		}
+	}
+	return true
 }
 
 // asInt — INTEGER/ENUMERATED в int64 (примитив).

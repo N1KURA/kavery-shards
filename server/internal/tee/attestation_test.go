@@ -1,6 +1,7 @@
 package tee
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"log"
 	"math/big"
 	"strings"
 	"testing"
@@ -120,29 +122,39 @@ func buildKeyDescription(challenge []byte, secLevel int64, bootState int64, lock
 // attestationApplicationId: appIDInSoftware=false — фикстурный layout (в
 // teeEnforced), true — как на РЕАЛЬНЫХ устройствах (в softwareEnforced:
 // имя пакета и дайджесты APK передаёт Keystore в userspace; полевой баг
-// CI #96 — парсер искал тег только в teeEnforced и на живом телефоне
-// получал пустой Packages → 403 apk_package_mismatch).
+// CI #96 — парсер искал тег только в teeEnforced).
+// Имя пакета — OCTET_STRING (тег 4) — строго по ASN.1-модуле KeyMint:
+// AttestationPackageInfo ::= SEQUENCE { package_name OCTET_STRING,
+// version INTEGER }. Полевой баг CI #103: старые фикстуры кодировали
+// имя UTF8String'ом, а парсер собирал имена только из тега 12 —
+// на живом телефоне (реальный Keystore кодирует OCTET_STRING) Packages
+// был пуст → 403 apk_package_mismatch.
 func buildKeyDescriptionLoc(challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte, appIDInSoftware bool) []byte {
-	rot := derSeq(derOctet([]byte("vbkey-test")), derBool(locked), derEnum(bootState), derOctet([]byte("vbhash")))
 	appIDInner := derSeq(
-		derSet(derSeq(derUTF8(pkg), derInt(1))),
+		derSet(derSeq(derOctet([]byte(pkg)), derInt(1))),
 		derSet(derOctet(apkDigest)),
 	)
-	teeList := derSeq(derCtx(704, rot))
+	return buildKeyDescriptionAppID(challenge, secLevel, bootState, locked, appIDInner, appIDInSoftware)
+}
+
+// buildKeyDescriptionAppID — как buildKeyDescriptionLoc, но содержимое
+// AttestationApplicationId (appIDInner) задаётся вызывающим целиком —
+// для проверки толерантности парсера к формам кодирования.
+func buildKeyDescriptionAppID(challenge []byte, secLevel int64, bootState int64, locked bool, appIDInner []byte, appIDInSoftware bool) []byte {
+	rot := derSeq(derOctet([]byte("vbkey-test")), derBool(locked), derEnum(bootState), derOctet([]byte("vbhash")))
 	if appIDInSoftware {
 		// Реальный телефон: [709] в softwareEnforced, [704] — в teeEnforced.
 		return derSeq(
-			derInt(4),                                 // attestationVersion
-			derEnum(secLevel),                         // attestationSecurityLevel
-			derInt(100),                               // keyMintVersion
-			derEnum(secLevel),                         // keyMintSecurityLevel
-			derOctet(challenge),                       // challenge
-			derOctet([]byte{}),                        // uniqueId
+			derInt(4),           // attestationVersion
+			derEnum(secLevel),   // attestationSecurityLevel
+			derInt(100),         // keyMintVersion
+			derEnum(secLevel),   // keyMintSecurityLevel
+			derOctet(challenge), // challenge
+			derOctet([]byte{}),  // uniqueId
 			derSeq(derCtx(709, derOctet(appIDInner))), // softwareEnforced
-			teeList,                                   // teeEnforced
+			derSeq(derCtx(704, rot)),                  // teeEnforced
 		)
 	}
-	teeList = derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner)))
 	return derSeq(
 		derInt(4),           // attestationVersion
 		derEnum(secLevel),   // attestationSecurityLevel
@@ -151,8 +163,16 @@ func buildKeyDescriptionLoc(challenge []byte, secLevel int64, bootState int64, l
 		derOctet(challenge), // challenge
 		derOctet([]byte{}),  // uniqueId
 		derSeq(),            // softwareEnforced
-		teeList,             // teeEnforced
+		derSeq(derCtx(704, rot), derCtx(709, derOctet(appIDInner))), // teeEnforced
 	)
+}
+
+// makeChainAppID — цепочка с произвольным содержимым тега [709]
+// (размещение в softwareEnforced, как на живых устройствах; RootOfTrust
+// без verified boot — для тестов парсера RequireVerifiedBoot не включать).
+func makeChainAppID(t *testing.T, challenge []byte, secLevel int64, appIDInner []byte) *chainFixture {
+	t.Helper()
+	return makeChainRaw(t, buildKeyDescriptionAppID(challenge, secLevel, 0, true, appIDInner, true))
 }
 
 // chainFixture — тестовая цепочка root → intermediate → leaf с расширением.
@@ -171,6 +191,14 @@ func makeChain(t *testing.T, challenge []byte, secLevel int64, bootState int64, 
 // makeChainExt — makeChain с выбором размещения [709]
 // (appIDInSoftware=true — layout реального телефона, см. buildKeyDescriptionLoc).
 func makeChainExt(t *testing.T, challenge []byte, secLevel int64, bootState int64, locked bool, pkg string, apkDigest []byte, appIDInSoftware bool) *chainFixture {
+	t.Helper()
+	return makeChainRaw(t, buildKeyDescriptionLoc(challenge, secLevel, bootState, locked, pkg, apkDigest, appIDInSoftware))
+}
+
+// makeChainRaw — цепочка root → intermediate → leaf с заданным значением
+// расширения аттестации на листе (для произвольных сценариев кодирования
+// тега [709]).
+func makeChainRaw(t *testing.T, extensionValue []byte) *chainFixture {
 	t.Helper()
 	now := time.Now()
 	// Корень.
@@ -218,7 +246,7 @@ func makeChainExt(t *testing.T, challenge []byte, secLevel int64, bootState int6
 	}
 	leafTpl.ExtraExtensions = []pkix.Extension{{
 		Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 1, 17},
-		Value: buildKeyDescriptionLoc(challenge, secLevel, bootState, locked, pkg, apkDigest, appIDInSoftware),
+		Value: extensionValue,
 	}}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, intCert, &leafKey.PublicKey, intKey)
 	if err != nil {
@@ -440,3 +468,115 @@ func make32(seed byte) []byte {
 }
 
 func make32hex(seed byte) string { return hex.EncodeToString(make32(seed)) }
+
+// ── Полевой баг CI #103 (APK #103, 4de2aa0): по ASN.1-модуле KeyMint
+// AttestationPackageInfo.package_name — OCTET_STRING (тег 4); старый
+// парсер собирал имена только из UTF8String (тег 12), на живом телефоне
+// Packages=[] → 403 apk_package_mismatch. ──
+
+// appIDInnerWith — AttestationApplicationId: package_infos SET OF
+// AttestationPackageInfo + signature_digests SET OF OCTET_STRING;
+// nameTLV — кодировка имени пакета (derOctet как у Keystore / derUTF8).
+func appIDInnerWith(nameTLV func([]byte) []byte, pkgs []string, apkDigest []byte) []byte {
+	infos := make([][]byte, 0, len(pkgs))
+	for i, p := range pkgs {
+		infos = append(infos, derSeq(nameTLV([]byte(p)), derInt(int64(1+i))))
+	}
+	return derSeq(derSet(infos...), derSet(derOctet(apkDigest)))
+}
+
+func TestPackageNameIsOctetString(t *testing.T) {
+	// Стандартное кодирование Keystore: имя пакета — OCTET_STRING.
+	f := makeChain(t, []byte("c"), 1, 0, true, DefaultPackage, make32(0xAA))
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM, RequireVerifiedBoot: true}
+	chHex := hex.EncodeToString([]byte("c"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if err != nil {
+		t.Fatalf("OCTET_STRING package_name (реальный Keystore) должен приниматься: %v", err)
+	}
+	if len(res.Packages) != 1 || res.Packages[0] != DefaultPackage {
+		t.Fatalf("packages: %v", res.Packages)
+	}
+	if res.SignCertDigest != make32hex(0xAA) {
+		t.Fatalf("digest подписи APK потерян: %s", res.SignCertDigest)
+	}
+}
+
+func TestPackageNameUTF8Tolerated(t *testing.T) {
+	// Экзотические кодировщики (старые фикстуры): UTF8String в package_name —
+	// тоже распознаётся.
+	inner := appIDInnerWith(func(b []byte) []byte { return derUTF8(string(b)) }, []string{DefaultPackage}, make32(0xAA))
+	f := makeChainAppID(t, []byte("c"), 1, inner)
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if err != nil {
+		t.Fatalf("UTF8String package_name должен тоже приниматься: %v", err)
+	}
+	if len(res.Packages) != 1 || res.Packages[0] != DefaultPackage {
+		t.Fatalf("packages: %v", res.Packages)
+	}
+}
+
+func TestPackageNameMultipleInfos(t *testing.T) {
+	// SET OF с двумя AttestationPackageInfo: allowlist находит ожидаемый
+	// пакет (перебор SET'а, не только первый элемент).
+	inner := appIDInnerWith(derOctet, []string{"com.other.app", DefaultPackage}, make32(0xAA))
+	f := makeChainAppID(t, []byte("c"), 1, inner)
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if err != nil {
+		t.Fatalf("второй package_info должен находить ожидаемый пакет: %v", err)
+	}
+	if len(res.Packages) != 2 || res.Packages[1] != DefaultPackage {
+		t.Fatalf("packages: %v", res.Packages)
+	}
+}
+
+func TestPackageName32BytesNotADigest(t *testing.T) {
+	// Регресс эвристики: имя пакета ровно 32 байта должно попасть в
+	// Packages (структурный разбор), а НЕ в SignatureDigests (старый
+	// walk складывал туда любые 32-байтовые OCTET_STRING).
+	pkg := "com.example." + strings.Repeat("a", 20) // ровно 32 печатных байта
+	if len(pkg) != 32 {
+		t.Fatalf("подготовка: длина %d", len(pkg))
+	}
+	inner := appIDInnerWith(derOctet, []string{pkg}, make32(0xAA))
+	f := makeChainAppID(t, []byte("c"), 1, inner)
+	cfg := Config{APKCertSHA256: make32hex(0xAA), PackageNames: []string{pkg}, TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	res, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if err != nil {
+		t.Fatalf("32-байтовое имя пакета должно приниматься: %v", err)
+	}
+	if len(res.Packages) != 1 || res.Packages[0] != pkg {
+		t.Fatalf("packages: %q", res.Packages)
+	}
+	if res.SignCertDigest != make32hex(0xAA) {
+		t.Fatalf("digest подписи APK перепутан с именем пакета: %s", res.SignCertDigest)
+	}
+}
+
+func TestPackagesEmptyLogsRawTag709(t *testing.T) {
+	// Требование диагностики: если парсер не находит пакетов — в лог
+	// сервера уходят сырые байты тега [709] (hex) и место находки.
+	prev := log.Writer()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+	// AttestationApplicationId без имён пакета: SET с INTEGER'ом вместо
+	// AttestationPackageInfo.
+	inner := derSeq(derSet(derInt(7)), derSet(derOctet(make32(0xAA))))
+	f := makeChainAppID(t, []byte("c"), 1, inner)
+	cfg := Config{APKCertSHA256: make32hex(0xAA), TestRootPEM: f.RootPEM}
+	chHex := hex.EncodeToString([]byte("c"))
+	_, err := cfg.Verify(f.ChainB64, signChallenge(f, []byte(chHex+"|")), chHex, "")
+	if !errors.Is(err, ErrPackageMismatch) {
+		t.Fatalf("ожидаем ErrPackageMismatch, получили: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "[tee]") || !strings.Contains(out, "raw hex") || !strings.Contains(out, "softwareEnforced") {
+		t.Fatalf("ожидается debug-лог с сырыми байтами [709] и местом находки, получено: %q", out)
+	}
+}

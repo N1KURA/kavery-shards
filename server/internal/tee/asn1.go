@@ -122,24 +122,48 @@ func (n *derNode) walk(fn func(*derNode)) {
 	}
 }
 
-// findAuthorizationTag — найти контекстный тег [n] в softwareEnforced или
-// teeEnforced (nil-списки допустимы).
-//
-// Полевой баг CI #96: [709] attestationApplicationId на РЕАЛЬНЫХ устройствах
-// живёт в softwareEnforced — имя пакета и дайджесты подписи APK передаёт
-// Keystore в userspace, TEE лишь записывает blobs (документация Android
-// «Key Attestation»: attestationApplicationId — software-enforced). Поиск
-// только в teeEnforced давал пустой kd.Packages на живом телефоне →
-// 403 apk_package_mismatch, хотя синтетические фикстуры ([709] в
-// teeEnforced) были зелёными. Ищем в обоих списках.
-func findAuthorizationTag(software, teeList *derNode, tag uint64) *derNode {
-	for _, list := range []*derNode{software, teeList} {
-		if list == nil {
+// findAuthorizationTagLoc — найти контекстный тег [n] в softwareEnforced
+// или teeEnforced; второй результат — ГДЕ найдено («softwareEnforced» /
+// «teeEnforced» / «») — для debug-логов: реальное размещение [709]
+// attestationApplicationId различается между устройствами/версиями KeyMint
+// (полевой баг CI #96: искали только в teeEnforced — пустой Packages на
+// живом телефоне).
+func findAuthorizationTagLoc(software, teeList *derNode, tag uint64) (*derNode, string) {
+	for _, l := range [...]struct {
+		list *derNode
+		name string
+	}{{software, "softwareEnforced"}, {teeList, "teeEnforced"}} {
+		if l.list == nil {
 			continue
 		}
-		if n := list.findContext(tag); n != nil {
-			return n
+		if n := l.list.findContext(tag); n != nil {
+			return n, l.name
 		}
 	}
-	return nil
+	return nil, ""
+}
+
+// findAuthorizationTag — обёртка findAuthorizationTagLoc без указания места
+// (nil-списки допустимы).
+func findAuthorizationTag(software, teeList *derNode, tag uint64) *derNode {
+	n, _ := findAuthorizationTagLoc(software, teeList, tag)
+	return n
+}
+
+// derTLVBytes — пересобрать TLV из готового содержимого: идентификатор id
+// (например 0x30 для universal SEQUENCE) + DER-длина + content. Нужен для
+// нестандартной обёртки [709] EXPLICIT SEQUENCE (attestationAppIDBytes).
+func derTLVBytes(id byte, content []byte) []byte {
+	out := []byte{id}
+	if n := len(content); n < 0x80 {
+		out = append(out, byte(n))
+	} else {
+		var b []byte
+		for v := n; v > 0; v >>= 8 {
+			b = append([]byte{byte(v)}, b...)
+		}
+		out = append(out, byte(0x80|len(b)))
+		out = append(out, b...)
+	}
+	return append(out, content...)
 }
