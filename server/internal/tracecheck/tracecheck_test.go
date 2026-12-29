@@ -192,11 +192,23 @@ func TestAccOutOfRange(t *testing.T) {
 
 func TestHeadingJump(t *testing.T) {
 	tr := validWalk()
+	// Полевой баг 29.12 (16:58 MSK): честная ходьба ловила 422 trace_heading
+	// «поворот 178° за шаг 9 > 150°» — на шаге 250 мс смещение пешехода
+	// ~0.3–0.7 м меньше шума GPS, GPS-heading между соседними точками
+	// почти случайный, а легитимный разворот на 180° превышал бы любой
+	// порог <180°. Повороты/шум больше НЕ гейтятся — только диапазон.
 	tr[6].HeadingDeg = 359
 	tr[7].HeadingDeg = 0   // wrap-around — допустимо
-	tr[9].HeadingDeg = 200 // разворот без wrap — отказ (порог 150°)
+	tr[9].HeadingDeg = 200 // «разворот» 160° за шаг — честная ходьба, проходит
+	tr[10].HeadingDeg = 22 // скачок 178° — ровно полевой случай, проходит
+	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); err != nil {
+		t.Fatalf("шумный GPS-heading честной ходьбы не должен гейтиться: %v", err)
+	}
+
+	// Вне диапазона [0,360) — по-прежнему отказ (мусор/сломанный клиент).
+	tr[11].HeadingDeg = 400
 	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); Code(err) != "trace_heading" {
-		t.Fatalf("резкий поворот → trace_heading, получили %v", err)
+		t.Fatalf("heading 400° → trace_heading, получили %v", err)
 	}
 }
 
