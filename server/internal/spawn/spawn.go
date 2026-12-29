@@ -164,8 +164,13 @@ var (
 // Create — полный цикл ТЗ 3.1 для игрока в точке player.
 // Спавн персональный (UserID = авторизованный игрок, ТЗ п.4): видит его
 // только владелец, подписать может только владелец.
-func (s *Service) Create(userID string, player model.GeoPoint, now time.Time) (*model.Spawn, error) {
-	// Лимит: ≤1 активный осколок на игрока (ТЗ п.4.3).
+// accuracyM — точность GPS фикса скана (опционально, вариадик для старых
+// вызовов/тестов): внешний радиус кольца уменьшается на удвоенную точность,
+// чтобы РЕАЛЬНОЕ расстояние до осколка не выходило за 500 м радара даже при
+// худшей ошибке GPS в обе стороны (полевой баг: «точка за пределами 500 м» —
+// кольцо считалось от шумного фикса, а радар/пользователь меряют от уточнённого).
+func (s *Service) Create(userID string, player model.GeoPoint, now time.Time, accuracyM ...float64) (*model.Spawn, error) {
+	// Лимит: ≤1 активного осколка на игрока (ТЗ п.4.3).
 	active, err := s.store.ActiveSpawnsByUser(userID)
 	if err != nil {
 		return nil, err
@@ -196,7 +201,7 @@ func (s *Service) Create(userID string, player model.GeoPoint, now time.Time) (*
 		}
 	}
 
-	candidates, err := s.candidates(player, userID, now)
+	candidates, err := s.candidates(player, userID, now, accuracyM...)
 	if err != nil {
 		return nil, err
 	}
@@ -258,10 +263,23 @@ type Candidate struct {
 }
 
 // candidates — ТЗ 3.1 пп.1–4: кольцо, фильтры, скоринг, топ-10.
-func (s *Service) candidates(player model.GeoPoint, userID string, now time.Time) ([]Candidate, error) {
+func (s *Service) candidates(player model.GeoPoint, userID string, now time.Time, accuracyM ...float64) ([]Candidate, error) {
 	zonesList, err := s.zones()
 	if err != nil {
 		return nil, err
+	}
+	// Внешний радиус с запасом на GPS: базово 5 м (допуск привязки к пешей
+	// сети) + удвоенная точность фикса скана (ошибка может быть в обе
+	// стороны: и при выборе точки, и когда пользователь потом меряет
+	// расстояние). acc≤30 → внешний радиус ≥435 м, фактическое расстояние
+	// до осколка остаётся в пределах 500-метрового радара.
+	acc := 0.0
+	if len(accuracyM) > 0 && accuracyM[0] > 0 {
+		acc = accuracyM[0]
+	}
+	ringOuter := RingMaxM - 2*acc - 5
+	if ringOuter < RingMinM {
+		ringOuter = RingMinM
 	}
 	type cand struct {
 		p    model.GeoPoint
@@ -270,8 +288,8 @@ func (s *Service) candidates(player model.GeoPoint, userID string, now time.Time
 	var probes []cand
 	for i := 0; i < CandidatesProbe; i++ {
 		br := 360.0 * float64(i) / CandidatesProbe
-		// Чередуем радиусы кольца: 150–500 м.
-		r := RingMinM + (RingMaxM-RingMinM)*float64(i%4)/3
+		// Чередуем радиусы кольца: 150–ringOuter м (500 м с поправкой на GPS).
+		r := RingMinM + (ringOuter-RingMinM)*float64(i%4)/3
 		probes = append(probes, cand{p: geo.Shift(player, r, br), dist: r})
 	}
 
@@ -314,7 +332,7 @@ func (s *Service) candidates(player model.GeoPoint, userID string, now time.Time
 		// (ТЗ 3.1 п.1): FootwayNear смещает точку до 60 м и может
 		// вывести её из кольца (например 150 м → 111 м) — такие
 		// кандидаты отбрасываются, осколок всегда остаётся в кольце.
-		if d := geo.DistanceM(player, p); d < RingMinM-5 || d > RingMaxM+5 {
+		if d := geo.DistanceM(player, p); d < RingMinM-5 || d > ringOuter {
 			continue
 		}
 

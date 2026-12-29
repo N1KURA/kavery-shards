@@ -230,3 +230,24 @@ func TestBasicCheckerGlobalSpawn(t *testing.T) {
 		}
 	}
 }
+
+// Точность GPS при скане сжимает внешний радиус кольца: с acc=30 м
+// фактическое расстояние до осколка ≤ 465 м — с учётом ошибки GPS в обе
+// стороны реальное расстояние не выходит за 500-метровый радар (полевой
+// баг «точка за пределами 500 м»: кольцо считалось от шумного фикса).
+func TestSpawnWithinRadarWithAccuracy(t *testing.T) {
+	st := mem.New()
+	svc := NewService(st, memCache{}, &BasicChecker{}, st.Zones, testUUID, 1_000_000, 3.0)
+	center := model.GeoPoint{Lat: 55.75, Lng: 37.61}
+	sp, err := svc.Create("player-acc", center, time.Now(), 30)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	d := geo.DistanceM(center, sp.Point)
+	if d > RingMaxM-2*30-5 {
+		t.Fatalf("осколок за пределами радара с учётом GPS: %.0f м > %.0f м", d, RingMaxM-2*30-5)
+	}
+	if d < RingMinM-5 {
+		t.Fatalf("осколок ближе внутреннего радиуса кольца: %.0f м", d)
+	}
+}
