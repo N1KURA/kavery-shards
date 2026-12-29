@@ -7,8 +7,15 @@
 // интерактивная карта на flutter_map (чистый Dart, без NDK/jni — ограничение
 // сборки ТЗ сохраняется):
 //
-//   • база — тёмные тайлы CARTO Dark Matter (стиль «как тёмная тема Google
-//     Maps», без API-ключей, стабильный CDN);
+//   • база — тайлы FOSSGIS-зеркала OpenStreetMap (tile.openstreetmap.de,
+//     без API-ключей, дома/дороги/подписи до z19). Полевой случай 30.12:
+//     CARTO basemaps закрыли без-ключевой доступ — вместо карты тайл с
+//     водяным знаком «API KEY REQUIRED» (проверять нужно СОДЕРЖИМОЕ тайла,
+//     не только HTTP 200!). ESRI Street — «Map data not yet available»,
+//     ESRI Dark Gray — нет покрытия z17+; OSM-зеркало проверено тайлами
+//     и сеткой 2×2 у точки пилота. Тёмная тема — штатный darkModeTileBuilder
+//     flutter_map (инверсия+hue) поверх тех же тайлов + кнопка-переключатель
+//     «тёмная/светлая» (светлая — максимальная читаемость домов/дорог);
 //   • ВРАЩЕНИЕ ПО КОМПАСУ как на радаре (запрос владельца 30.12): компас
 //     достоверен → head-up («куда смотрю — туда вверх»), карта плавно
 //     доворачивается за курсом; компас недоступен → north-up + подсказка
@@ -21,7 +28,7 @@
 //     (routed-foot, OSRM) — полилиния «как дойти», время и расстояние;
 //     нет ответа — пунктирная прямая как раньше (карта не падает);
 //   • кнопки: вместить игрока+осколок, центрировать на себе, зум ±,
-//     вкл/выкл вращение по компасу, обновить маршрут;
+//     вкл/выкл вращение по компасу, тёмные/светлые тайлы, обновить маршрут;
 //   • карта открывается МГНОВЕННО — позиция берётся от радара
 //     (initialPosition, фикс 09514cf), дополнительно точечный
 //     getCurrentPosition с таймаутом форсирует свежий фикс.
@@ -92,6 +99,10 @@ class _MapScreenState extends State<MapScreen>
   CompassReading? _compass;
   int _rotation = 0; // Surface rotation 0..3 (portrait/landscape)
   bool _rotateFollow = true; // карта доворачивается за курсом (head-up)
+  // Тёмные тайлы (darkModeTileBuilder — инверсия+hue поверх OSM). По
+  // умолчанию ВКЛ: полевые сессии вечерние, OLED-экран. Кнопка-слои
+  // переключает на светлую OSM — максимальная читаемость домов/дорог.
+  bool _darkTiles = true;
   double _appliedRotation = 0; // что сейчас применено к карте
   StreamSubscription<CompassReading>? _compassSub;
 
@@ -380,12 +391,13 @@ class _MapScreenState extends State<MapScreen>
                       ),
                       children: [
                         TileLayer(
+                          // FOSSGIS-зеркало OSM: без ключей, дома/дороги до
+                          // z19 (CARTO с 2026 требует API-ключ — полевой
+                          // скрин 30.12 «API KEY REQUIRED» вместо тайлов).
                           urlTemplate:
-                              'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-                          subdomains: const ['a', 'b', 'c', 'd'],
+                              'https://tile.openstreetmap.de/{z}/{x}/{y}.png',
                           userAgentPackageName: 'app.kavery.shards.kavery_shards',
-                          retinaMode:
-                              MediaQuery.devicePixelRatioOf(context) > 1.0,
+                          tileBuilder: _darkTiles ? darkModeTileBuilder : null,
                         ),
                         // Слои радара: точность игрока + зона подписания 30 м.
                         CircleLayer(circles: [
@@ -477,7 +489,7 @@ class _MapScreenState extends State<MapScreen>
                         ]),
                       ],
                     ),
-                    // Атрибуция источников (правило OSM/CARTO).
+                    // Атрибуция источников (правило OSM/FOSSGIS).
                     Positioned(
                       right: 8,
                       bottom: 6,
@@ -486,7 +498,7 @@ class _MapScreenState extends State<MapScreen>
                             horizontal: 6, vertical: 2),
                         color: Colors.black.withOpacity(0.45),
                         child: const Text(
-                          '© OpenStreetMap · © CARTO · маршрут OSRM',
+                          '© OpenStreetMap contributors (FOSSGIS) · маршрут OSRM',
                           style: TextStyle(
                               color: Colors.white54, fontSize: 9),
                         ),
@@ -583,6 +595,19 @@ class _MapScreenState extends State<MapScreen>
                       }
                     }),
                   ),
+                  // Тёмные/светлые тайлы (запрос владельца 30.12: «чтоб дома
+                  // и дороги видно было» — на светлой OSM читаемость
+                  // максимальная, тёмная по умолчанию для вечера/OLED).
+                  IconButton.filledTonal(
+                    tooltip: _darkTiles
+                        ? 'Тайлы: тёмные — переключить на светлые'
+                        : 'Тайлы: светлые — переключить на тёмные',
+                    icon: Icon(_darkTiles
+                        ? Icons.dark_mode
+                        : Icons.light_mode),
+                    onPressed: () =>
+                        setState(() => _darkTiles = !_darkTiles),
+                  ),
                   if (sp != null)
                     IconButton.filledTonal(
                       tooltip: 'Обновить маршрут',
@@ -649,7 +674,7 @@ class _MapScreenState extends State<MapScreen>
     if (_route != null && _routeDistM != null && _routeDurS != null) {
       final mins = (_routeDurS! / 60).round();
       return 'Пешком: ${_routeDistM!.toStringAsFixed(0)} м · ~$mins мин '
-          '(по прямой ${_directM()} м)';
+          '(по прямой ${_directM()?.toStringAsFixed(0) ?? "—"} м)';
     }
     if (_routeFailed) return 'Маршрут недоступен — показываю прямую (пунктир)';
     return '';
