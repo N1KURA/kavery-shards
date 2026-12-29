@@ -105,7 +105,8 @@ func TestTiming(t *testing.T) {
 }
 
 func TestNoMovement(t *testing.T) {
-	// ТЗ п.11.3: одинаковые координаты — impossible_speed/no_movement.
+	// ТЗ п.11.3: одинаковые координаты — no_movement (impossible_speed
+	// больше не ставится за повтор фикса — шум-толерантная геометрия).
 	tr := validWalk()
 	for i := range tr {
 		tr[i].Lat = tr[0].Lat
@@ -118,7 +119,8 @@ func TestNoMovement(t *testing.T) {
 }
 
 func TestTeleportInTrace(t *testing.T) {
-	// ТЗ п.11.4: прыжок 100 м за 1 шаг → impossible_speed.
+	// ТЗ п.11.4: прыжок 100 м за 1 шаг → impossible_speed (жёсткий потолок
+	// скачка 60 м — телепорт-масштаб).
 	tr := validWalk()
 	tr[7].Lat += 100.0 / 111320.0
 	err := Validate(Input{Trace: tr, Spawn: spawnPoint()})
@@ -192,7 +194,7 @@ func TestHeadingJump(t *testing.T) {
 	tr := validWalk()
 	tr[6].HeadingDeg = 359
 	tr[7].HeadingDeg = 0   // wrap-around — допустимо
-	tr[9].HeadingDeg = 200 // резкий разворот без wrap — отказ
+	tr[9].HeadingDeg = 200 // разворот без wrap — отказ (порог 150°)
 	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); Code(err) != "trace_heading" {
 		t.Fatalf("резкий поворот → trace_heading, получили %v", err)
 	}
@@ -251,5 +253,65 @@ func TestNaNRejected(t *testing.T) {
 	tr[4].Lng = math.NaN()
 	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); Code(err) != "trace_invalid" {
 		t.Fatalf("NaN → trace_invalid, получили %v", err)
+	}
+}
+
+// noisyRealWalk — «полевая» трасса (эмуляция реального телефона): GPS 1 Гц,
+// шум фиксов ±9–11 м, клиент сэмплирует 4 точки на фикс (250 мс). Требование
+// полевого теста eb68f59: такая трасса ОБЯЗАНА проходить Validate — раньше
+// сырые шаги давали 422 impossible_speed и бан после 3 подач.
+func noisyRealWalk() []model.SensorSample {
+	spawn := spawnPoint()
+	// шум фиксов, м (детерминированный; 5 фиксов на окно 4.75 с)
+	offsets := []float64{9, -7, 11, -9, -8}
+	var tr []model.SensorSample
+	t := int64(0)
+	for fi := 0; len(tr) < 20; fi++ {
+		progress := 2.0 * float64(t) / 1000.0 // пешеход 2 м/с
+		lat := spawn.Lat - (40.0 - progress + offsets[fi])/111320.0
+		for k := 0; k < 4 && len(tr) < 20; k++ {
+			tr = append(tr, model.SensorSample{
+				TMS:        t + int64(k)*250,
+				Lat:        lat,
+				Lng:        spawn.Lng,
+				AccuracyM:  10,
+				AccM:       9.8 + 0.6*float64(k%3),
+				GyroM:      0.05 + 0.04*float64(k%3),
+				MagM:       47 + 1.5*float64(k%3),
+				HeadingDeg: 350,
+			})
+		}
+		t += 1000
+	}
+	return tr
+}
+
+func TestNoisyRealWalk(t *testing.T) {
+	// Реальная ходьба 1 Гц с шумом ±10 м обязана проходить (полевой баг
+	// eb68f59: impossible_speed на живой ходьбе → 3 флага → shadowban).
+	tr := noisyRealWalk()
+	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); err != nil {
+		t.Fatalf("шумная ходьба 1 Гц ±10 м отклонена: %v", err)
+	}
+}
+
+func TestGpsNoiseOutliersRejected(t *testing.T) {
+	// Трасса-мусор: скачки ~35 м в большинстве шагов (правдоподобный
+	// максимум при acc 8+8 ≈ 24.5 м) → слишком много выбросов → отказ.
+	tr := walkTrace(20, 32, 1.5, 250)
+	for i := 1; i < len(tr); i += 2 {
+		tr[i].Lat += 35.0 / 111320.0
+	}
+	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); Code(err) != "impossible_speed" {
+		t.Fatalf("трасса из GPS-скачков → impossible_speed, получили %v", err)
+	}
+}
+
+func TestWindowSpeedRejected(t *testing.T) {
+	// Плавная «езда» 8 м/с без единого скачка: каждый шаг правдоподобен,
+	// но средняя скорость окна — не пешеход.
+	tr := walkTrace(20, 40, 8.0, 250)
+	if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); Code(err) != "impossible_speed" {
+		t.Fatalf("плавные 8 м/с → impossible_speed, получили %v", err)
 	}
 }
