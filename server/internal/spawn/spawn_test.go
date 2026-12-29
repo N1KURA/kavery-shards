@@ -55,13 +55,13 @@ func newTestService(t *testing.T, center model.GeoPoint) (*Service, *mem.Store, 
 
 type memCache struct{}
 
-func (memCache) Close() error                                             { return nil }
-func (memCache) RememberNullifier(string) (bool, error)                   { return true, nil }
-func (memCache) HeatmapTouch(string, model.GeoPoint) error                { return nil }
-func (memCache) RateIncr(string, time.Duration) (int64, error)            { return 1, nil }
-func (memCache) RememberLocation(string, model.GeoPoint, time.Time) error { return nil }
-func (memCache) LastLocation(string) (model.GeoPoint, time.Time, bool) {
-	return model.GeoPoint{}, time.Time{}, false
+func (memCache) Close() error                                                      { return nil }
+func (memCache) RememberNullifier(string) (bool, error)                            { return true, nil }
+func (memCache) HeatmapTouch(string, model.GeoPoint) error                         { return nil }
+func (memCache) RateIncr(string, time.Duration) (int64, error)                     { return 1, nil }
+func (memCache) RememberLocation(string, model.GeoPoint, float64, time.Time) error { return nil }
+func (memCache) LastLocation(string) (model.GeoPoint, float64, time.Time, bool) {
+	return model.GeoPoint{}, 0, time.Time{}, false
 }
 
 var uuidSeq = 0

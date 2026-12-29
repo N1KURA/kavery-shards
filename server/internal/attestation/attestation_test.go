@@ -550,7 +550,7 @@ func TestDeviceKeyBinding(t *testing.T) {
 	}
 	// Симулируем реальную ходьбу между осколками: последняя подтверждённая
 	// позиция — 5 минут назад (иначе анти-телепорт отклонит мгновенный прыжок).
-	e.cc.RememberLocation("player-1", model.GeoPoint{Lat: last.Lat, Lng: last.Lng}, time.Now().Add(-5*time.Minute))
+	e.cc.RememberLocation("player-1", model.GeoPoint{Lat: last.Lat, Lng: last.Lng}, 8, time.Now().Add(-5*time.Minute))
 	res2, err := e.svc.Submit("player-1", req, "ip")
 	if err != nil {
 		t.Fatalf("свежая TEE-аттестация должна приниматься: %v", err)

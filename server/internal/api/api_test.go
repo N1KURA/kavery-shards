@@ -120,6 +120,20 @@ func scanWithProof(t *testing.T, base, token string, ca *testtee.CA, lat, lng fl
 	})
 }
 
+// scanWithAcc — как scanWithProof, но с заданной точностью GPS (тесты шума
+// фикса: полевой баг 29.12 — Wi-Fi/сотовый фикс «прыгает» при accuracy ≤30 м).
+func scanWithAcc(t *testing.T, base, token string, ca *testtee.CA, lat, lng, accM float64) (*http.Response, map[string]any) {
+	t.Helper()
+	chID, chHex := deviceProofChallenge(t, base, token)
+	chBytes, _ := hex.DecodeString(chHex)
+	chain := ca.Issue(testtee.Options{Challenge: chBytes})
+	proof := chain.Proof(chID, chHex, "")
+	return postJSON(t, base+"/api/v1/spawns/scan", token, map[string]any{
+		"location":     map[string]any{"lat": lat, "lng": lng, "accuracy_m": accM, "timestamp_ms": time.Now().UnixMilli()},
+		"device_proof": proof,
+	})
+}
+
 // attestWithTEE — полный контур аттестации: challenge → трасса → подача.
 func attestWithTEE(t *testing.T, base, token string, ca *testtee.CA, spID string, spawnPoint model.GeoPoint) (*http.Response, map[string]any) {
 	t.Helper()
@@ -330,7 +344,7 @@ func TestE2EPlayerJourney(t *testing.T) {
 	// третья означила бы теневой бан до успешной аттестации.
 
 	// Симуляция реальной ходьбы: последняя позиция (точка скана) 3 мин назад.
-	cc.RememberLocation(uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, time.Now().Add(-3*time.Minute))
+	cc.RememberLocation(uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, 8, time.Now().Add(-3*time.Minute))
 
 	// Полная валидная аттестация → 201, баланс, verified (ТЗ п.5/п.6).
 	resp, out = attestWithTEE(t, base, s.token, ca, spID, spObj.Point)
@@ -467,7 +481,7 @@ func TestSeasonGoal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, time.Now().Add(-3*time.Minute))
+	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, 8, time.Now().Add(-3*time.Minute))
 	resp, out = attestWithTEE(t, base, s.token, ca, sp, spawnObj.Point)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("attest: %d %v", resp.StatusCode, out)
@@ -506,8 +520,15 @@ func TestScanRateLimitAndCooldown(t *testing.T) {
 	}
 	spID := out["id"].(string)
 
-	// Мгновенный телепорт: скан за 1000 км через 2 с → 422 teleport + флаг.
-	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, time.Now().Add(-2*time.Second))
+	// Осколок claimed: активного спавна больше нет — телепорт-проверка
+	// достижима (проверка 409 теперь стоит ДО анти-телепорта).
+	spObj, _ := st.SpawnByID(spID)
+	spObj.Status = model.SpawnStatusClaimed
+	_ = st.UpdateSpawn(spObj)
+
+	// Мгновенный телепорт: скан за 7500 км через 2 с → 422 teleport + флаг
+	// (прыжок в другой регион, >5 км — однозначный телепорт).
+	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, 8, time.Now().Add(-2*time.Second))
 	resp, out = scanWithProof(t, base, s.token, ca, 40.71, -74.01) // Нью-Йорк
 	if resp.StatusCode != 422 || errCode(out) != "teleport" {
 		t.Fatalf("телепорт-скан: %d %v", resp.StatusCode, out)
@@ -524,12 +545,69 @@ func TestScanRateLimitAndCooldown(t *testing.T) {
 	}
 
 	// Осколок claimed → cooldown: новый скан в течение 120 с → 429.
-	spObj, _ := st.SpawnByID(spID)
-	spObj.Status = model.SpawnStatusClaimed
-	_ = st.UpdateSpawn(spObj)
 	resp, out = scanWithProof(t, base, s.token, ca, 55.75, 37.61)
 	if resp.StatusCode != http.StatusTooManyRequests || errCode(out) != "spawn_cooldown" {
 		t.Fatalf("cooldown: %d %v", resp.StatusCode, out)
+	}
+}
+
+// Полевой баг 29.12 (родственник impossible_speed 16b8e2f / no_movement
+// 97f0436): прыжок Wi-Fi/сотового фикса на ~1.4 км при заявленной точности
+// 25 м давал честному игроку 422 teleport + флаг за каждый «Повторить» →
+// 3 флага → теневой бан. Теперь: прыжок в пределах суммарной точности —
+// шум GPS, скан проходит; >30 м/с, но ≤5 км — 422 БЕЗ флага; только
+// однозначный прыжок в другой регион ставит флаг.
+func TestScanTeleportNoise(t *testing.T) {
+	srv, st, cc, ca := newServer(t)
+	base := srv.URL
+	s := registerWithTEE(t, base, ca, "3f2504e0-4f89-41d3-9a0c-0305e82c3306")
+
+	// 1) Прыжок фикса ~1.4 км за 5 с (≈275 м/с): три «Повторить» подряд —
+	//    все 422 teleport и НИ ОДНОГО флага (раньше это был теневой бан).
+	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.7510, Lng: 37.6200}, 25, time.Now().Add(-5*time.Second))
+	for i := 0; i < 3; i++ {
+		resp, out := scanWithAcc(t, base, s.token, ca, 55.7400, 37.6100, 25)
+		if resp.StatusCode != 422 || errCode(out) != "teleport" {
+			t.Fatalf("прыжок ~1.4 км #%d: %d %v", i, resp.StatusCode, out)
+		}
+	}
+	u, _ := st.UserByID(s.uid)
+	if len(u.Flags) != 0 || u.ShadowBan {
+		t.Fatalf("шум GPS не должен флагать: flags=%v shadow_ban=%v", u.Flags, u.ShadowBan)
+	}
+
+	// 2) Прыжок 50 м при dt=1 с (>30 м/с), но в пределах суммарной точности
+	//    (25+25+30=80 м) — это шум GPS: скан проходит, осколок создаётся.
+	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, 25, time.Now().Add(-1*time.Second))
+	resp, out := scanWithAcc(t, base, s.token, ca, 55.7504, 37.6104, 25)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("скан в пределах шума GPS: %d %v", resp.StatusCode, out)
+	}
+	spID := out["id"].(string)
+
+	// 3) Однозначный телепорт (Москва → Нью-Йорк, ~7500 км): 422 + ФЛАГ
+	//    (контракт e2e шага 7 сохранён). Активный осколок закрываем claimed,
+	//    иначе 409 spawn_already_active сработал бы до телепорта.
+	spObj, _ := st.SpawnByID(spID)
+	spObj.Status = model.SpawnStatusClaimed
+	_ = st.UpdateSpawn(spObj)
+	cc.RememberLocation(s.uid, model.GeoPoint{Lat: 55.75, Lng: 37.61}, 8, time.Now().Add(-2*time.Second))
+	resp, out = scanWithProof(t, base, s.token, ca, 40.71, -74.01)
+	if resp.StatusCode != 422 || errCode(out) != "teleport" {
+		t.Fatalf("телепорт-скан: %d %v", resp.StatusCode, out)
+	}
+	u, _ = st.UserByID(s.uid)
+	foundTele := false
+	for _, f := range u.Flags {
+		if f == "teleport" {
+			foundTele = true
+		}
+	}
+	if !foundTele {
+		t.Fatalf("флаг teleport при прыжке в другой регион: %v", u.Flags)
+	}
+	if u.ShadowBan {
+		t.Fatal("один флаг не должен банить")
 	}
 }
 
