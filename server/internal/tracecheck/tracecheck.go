@@ -49,9 +49,6 @@ const (
 	AccStdMin           = 0.25 // разброс акселерометра живого движения
 	MinMovingPathM      = 3.0  // порог «движение» для проверки acc_std
 	GyroMagStdMin       = 0.01 // не константный поток датчика
-	// Поворот за шаг: GPS-heading обновляется дискретно (~1 Гц) — разворот
-	// на перекрёстке приходит ОДНИМ скачком; 150° — верхний sanity.
-	MaxHeadingStepDeg = 150.0
 )
 
 // Error — отказ с кодом (код попадает в HTTP-ответ и reject_reason).
@@ -124,7 +121,7 @@ func Validate(in Input) error {
 		if p.AccuracyM <= MaxAccuracyOutlierM && i != len(tr)-1 {
 			outliers++
 			if outliers > MaxAccuracyOutliers {
-				return reject("gps_inaccurate", "точка %d: accuracy %.1f м > %.0f (больше %d исключений)", i, p.AccuracyM, MaxAccuracyOutlierM, MaxAccuracyOutliers)
+				return reject("gps_inaccurate", "точка %d: accuracy %.1f м > %.0f (больше %d исключений)", i, p.AccuracyM, MaxAccuracyM, MaxAccuracyOutliers)
 			}
 			continue
 		}
@@ -254,33 +251,23 @@ func checkGyroMag(tr []model.SensorSample) error {
 	return nil
 }
 
-// checkHeading — heading_deg ∈ [0,360), поворот за шаг ≤150° (GPS-heading
-// обновляется дискретно ~1 Гц — разворот приходит одним скачком).
+// checkHeading — heading_deg ∈ [0,360) (валидность диапазона). Поворот за
+// шаг НЕ гейтится (полевой баг 29.12, 16:58 MSK: честная ходьба ловила
+// 422 trace_heading «поворот 178° за шаг 9 > 150°»): на шаге 250 мс пешеход
+// смещается ~0.3–0.7 м — меньше шума GPS (±5–15 м), поэтому Position.heading
+// (bearing двух последних фиксов) между соседними точками — почти случайный
+// угол, а легитимный разворот на тропе (180°) превышал бы ЛЮБОЙ порог <180°
+// (порог уже поднимали 60°→150° — не помогло). Подделка heading читеру
+// ничего не даёт: геометрия трассы (скачки >60 м, средняя скорость окна,
+// путь ≥5 м), акселерометр (коридор + std), gyro/mag, TEE, nullifier и
+// replay остаются; HeadingDeg — телеметрия профиля движения.
 func checkHeading(tr []model.SensorSample) error {
-	prev := tr[0].HeadingDeg
-	if prev < 0 || prev >= 360 {
-		return reject("trace_heading", "heading %.1f вне [0,360)", prev)
-	}
-	for i := 1; i < len(tr); i++ {
-		h := tr[i].HeadingDeg
-		if h < 0 || h >= 360 {
-			return reject("trace_heading", "heading %.1f вне [0,360) в точке %d", h, i)
+	for i, p := range tr {
+		if p.HeadingDeg < 0 || p.HeadingDeg >= 360 {
+			return reject("trace_heading", "heading %.1f вне [0,360) в точке %d", p.HeadingDeg, i)
 		}
-		if d := angDelta(prev, h); d > MaxHeadingStepDeg {
-			return reject("trace_heading", "поворот %.0f° за шаг %d > %.0f°", d, i, MaxHeadingStepDeg)
-		}
-		prev = h
 	}
 	return nil
-}
-
-// angDelta — минимальная разница углов 0..180 с учётом wrap-around.
-func angDelta(a, b float64) float64 {
-	d := math.Mod(math.Abs(b-a), 360)
-	if d > 180 {
-		d = 360 - d
-	}
-	return d
 }
 
 // stdev — стандартное отклонение (несмещённое не требуется: совокупность точек).
