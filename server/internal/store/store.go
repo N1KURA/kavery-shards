@@ -101,9 +101,11 @@ type Cache interface {
 	RateIncr(key string, window time.Duration) (int64, error)
 	// RememberLocation — сохранить последнюю подтверждённую позицию игрока
 	// (скан/аттестация) для анти-телепорт проверок (ТЗ п.4.3/п.5.6).
-	// Сырые координаты живут ≤24 ч ТОЛЬКО в кэше, не в PostgreSQL.
-	RememberLocation(userID string, p model.GeoPoint, at time.Time) error
-	// LastLocation — последняя подтверждённая позиция (point, время);
-	// ok=false, если записи нет или она старше окна анти-телепорта.
-	LastLocation(userID string) (p model.GeoPoint, at time.Time, ok bool)
+	// accM — заявленная точность фикса (м, ≥0). Сырые координаты живут
+	// ≤24 ч ТОЛЬКО в кэше, не в PostgreSQL.
+	RememberLocation(userID string, p model.GeoPoint, accM float64, at time.Time) error
+	// LastLocation — последняя подтверждённая позиция (point, точность
+	// фикса, время); ok=false, если записи нет или она старше окна
+	// анти-телепорта.
+	LastLocation(userID string) (p model.GeoPoint, accM float64, at time.Time, ok bool)
 }

@@ -86,8 +86,13 @@ func (m *Mem) RateIncr(key string, window time.Duration) (int64, error) {
 }
 
 // locRow — последняя подтверждённая позиция игрока (анти-телепорт).
+// acc — заявленная точность фикса (м): нужна, чтобы отличить шум GPS
+// (Wi-Fi/сотовый фикс «прыгнул» на сотни метров при accuracy ≤30 м) от
+// настоящего телепорта (полевой баг 29.12: честный игрок ловил 3×teleport
+// и теневой бан за один стоящий прыжок сети).
 type locRow struct {
 	point model.GeoPoint
+	acc   float64
 	at    time.Time
 }
 
@@ -95,21 +100,21 @@ type locRow struct {
 // телепорта; сырые координаты в БД не попадают, ТЗ п.7: без координат в логах).
 const LocationTTL = 24 * time.Hour
 
-func (m *Mem) RememberLocation(userID string, p model.GeoPoint, at time.Time) error {
+func (m *Mem) RememberLocation(userID string, p model.GeoPoint, accM float64, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.locs[userID] = &locRow{point: p, at: at}
+	m.locs[userID] = &locRow{point: p, acc: accM, at: at}
 	return nil
 }
 
-func (m *Mem) LastLocation(userID string) (model.GeoPoint, time.Time, bool) {
+func (m *Mem) LastLocation(userID string) (model.GeoPoint, float64, time.Time, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.locs[userID]
 	if !ok || time.Since(r.at) > LocationTTL {
-		return model.GeoPoint{}, time.Time{}, false
+		return model.GeoPoint{}, 0, time.Time{}, false
 	}
-	return r.point, r.at, true
+	return r.point, r.acc, r.at, true
 }
 
 // ActivePlayers — число активных игроков в heatmap (для мониторинга):
@@ -186,35 +191,45 @@ func (r *Redis) RateIncr(key string, window time.Duration) (int64, error) {
 }
 
 // RememberLocation / LastLocation — последняя подтверждённая позиция
-// (анти-телепорт, ТЗ п.4.3): ключ loc:{user_id} «lat,lng,unix_ms» с TTL 24 ч.
+// (анти-телепорт, ТЗ п.4.3): ключ loc:{user_id} «lat,lng,acc,unix_ms»
+// (v2; старый формат «lat,lng,unix_ms» читается как acc=0) с TTL 24 ч.
 // Сырые координаты живут только в кэше (в PostgreSQL и логах их нет).
 const locationTTL = 24 * time.Hour
 
-func (r *Redis) RememberLocation(userID string, p model.GeoPoint, at time.Time) error {
-	v := formatPoint(p) + "," + strconv.FormatInt(at.UnixMilli(), 10)
+func (r *Redis) RememberLocation(userID string, p model.GeoPoint, accM float64, at time.Time) error {
+	v := formatPoint(p) + "," + strconv.FormatFloat(accM, 'f', 1, 64) + "," + strconv.FormatInt(at.UnixMilli(), 10)
 	return r.rdb.Set(r.ctx, "loc:"+userID, v, locationTTL).Err()
 }
 
-func (r *Redis) LastLocation(userID string) (model.GeoPoint, time.Time, bool) {
+func (r *Redis) LastLocation(userID string) (model.GeoPoint, float64, time.Time, bool) {
 	s, err := r.rdb.Get(r.ctx, "loc:"+userID).Result()
 	if err != nil {
-		return model.GeoPoint{}, time.Time{}, false
+		return model.GeoPoint{}, 0, time.Time{}, false
 	}
 	parts := strings.Split(s, ",")
-	if len(parts) != 3 {
-		return model.GeoPoint{}, time.Time{}, false
+	if len(parts) != 3 && len(parts) != 4 {
+		return model.GeoPoint{}, 0, time.Time{}, false
 	}
 	lat, err1 := strconv.ParseFloat(parts[0], 64)
 	lng, err2 := strconv.ParseFloat(parts[1], 64)
-	ms, err3 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return model.GeoPoint{}, time.Time{}, false
+	var acc float64
+	if len(parts) == 4 {
+		if acc, err1 = strconv.ParseFloat(parts[2], 64); err1 != nil {
+			return model.GeoPoint{}, 0, time.Time{}, false
+		}
+		if acc < 0 {
+			acc = 0
+		}
+	}
+	ms, err3 := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+	if err2 != nil || err3 != nil {
+		return model.GeoPoint{}, 0, time.Time{}, false
 	}
 	at := time.UnixMilli(ms)
 	if time.Since(at) > locationTTL {
-		return model.GeoPoint{}, time.Time{}, false
+		return model.GeoPoint{}, 0, time.Time{}, false
 	}
-	return model.GeoPoint{Lat: lat, Lng: lng}, at, true
+	return model.GeoPoint{Lat: lat, Lng: lng}, acc, at, true
 }
 
 func formatPoint(p model.GeoPoint) string {

@@ -19,6 +19,16 @@ import (
 	"shards/internal/tee"
 )
 
+// scanTeleportFlagDistM — прыжок последней подтверждённой позиции дальше
+// которого (м) скан-телепорт считается однозначным и ставит флаг. Прыжки
+// короче — отказ 422 БЕЗ флага: Wi-Fi/сотовый фикс может «прыгнуть» на
+// сотни метров — километры при заявленной точности ≤30 м, и шум GPS не
+// должен банить (полевой баг 29.12: 3×«Повторить» → 3×teleport → теневой
+// бан; родственник impossible_speed 16b8e2f и no_movement 97f0436).
+// Награду это не открывает: без честной трассы payout невозможен
+// (tracecheck: teleport/too_far/датчики, ТЗ п.5.5–5.7).
+const scanTeleportFlagDistM = 5000.0
+
 // ── Auth (ТЗ 3.3 + античит п.2: регистрация только с TEE-аттестацией) ──
 
 type registerRequest struct {
@@ -423,22 +433,12 @@ func (d *Deps) spawnScan(w http.ResponseWriter, r *http.Request, userID string) 
 			msg: "mock_location: обнаружена подмена геолокации"})
 		return
 	}
-	// ── анти-телепорт относительно последней подтверждённой позиции ──
-	if d.Cache != nil {
-		if prev, prevAt, ok := d.Cache.LastLocation(userID); ok {
-			dt := now.Sub(prevAt).Seconds()
-			if dt <= 0 {
-				dt = 1
-			}
-			if v := geoDist(prev, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng}) / dt; v > 30.0 {
-				d.flagUser(u, "teleport")
-				writeErrCode(w, &codeErr{code: "teleport", status: 422,
-					msg: "teleport: скорость к последней позиции >30 м/с"})
-				return
-			}
-		}
-	}
 	// ── активный спавн уже есть → 409 с возвратом текущего (ТЗ п.4.3) ──
+	// Проверка ДО анти-телепорта: повторный скан с активным осколком —
+	// штатное действие клиента (обновление радара/«Повторить») и не должно
+	// оцениваться античитом. Полевой баг 29.12: честный игрок с активным
+	// осколком и прыгнувшим Wi-Fi-фиксом получал 422 teleport вместо 409
+	// и уходил в теневой бан за три нажатия «Повторить».
 	if active, err := d.Store.ActiveSpawnsByUser(userID); err == nil && len(active) > 0 {
 		cur := active[0]
 		cur.SeedServer = ""
@@ -448,6 +448,31 @@ func (d *Deps) spawnScan(w http.ResponseWriter, r *http.Request, userID string) 
 			"spawn": cur,
 		})
 		return
+	}
+	// ── анти-телепорт относительно последней подтверждённой позиции ──
+	// Трёхступенчато (шум GPS не банит — см. scanTeleportFlagDistM):
+	//   • прыжок в пределах суммарной точности фиксов +30 м — это шум GPS,
+	//     скан проходит без отказа;
+	//   • >30 м/с при прыжке ≤5 км — отказ 422 teleport БЕЗ флага
+	//     (следующий хороший фикс пройдёт, как с impossible_speed);
+	//   • прыжок >5 км (другой регион, как в e2e Москва→Нью-Йорк) —
+	//     422 + флаг: однозначный телепорт.
+	if d.Cache != nil {
+		if prev, prevAcc, prevAt, ok := d.Cache.LastLocation(userID); ok {
+			dt := now.Sub(prevAt).Seconds()
+			if dt <= 0 {
+				dt = 1
+			}
+			dist := geoDist(prev, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng})
+			if dist > prevAcc+loc.AccuracyM+30 && dist/dt > 30.0 {
+				if dist > scanTeleportFlagDistM {
+					d.flagUser(u, "teleport")
+				}
+				writeErrCode(w, &codeErr{code: "teleport", status: 422,
+					msg: "teleport: скорость к последней позиции >30 м/с"})
+				return
+			}
+		}
 	}
 	// ── cooldown 120 с после claimed/expired (ТЗ п.4.3; предпроверка —
 	// авторитетная проверка внутри Spawner.Create) ──
@@ -504,7 +529,7 @@ func (d *Deps) spawnScan(w http.ResponseWriter, r *http.Request, userID string) 
 	}
 	// Последняя подтверждённая позиция — точка скана (анти-телепорт).
 	if d.Cache != nil {
-		_ = d.Cache.RememberLocation(userID, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng}, now)
+		_ = d.Cache.RememberLocation(userID, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng}, loc.AccuracyM, now)
 	}
 	// seed_server скрыт до раскрытия (ТЗ 3.1 п.7).
 	sp.SeedServer = ""
@@ -527,7 +552,7 @@ func (d *Deps) scanDeviceProof(u *model.User, proof *model.DeviceProof) (*challe
 		return nil, nil, &codeErr{code: teeCode(verr), status: http.StatusForbidden, msg: verr.Error()}
 	}
 	// Привязка ключа обновляется свежей TEE-аттестацией (ТЗ п.2.2:
-	// «подписи тем же ключом или свежей TEE-аттестацией»; новый ключ
+	// «подписи тем же ключом или свежой TEE-аттестацией»; новый ключ
 	// на каждый challenge — ТЗ п.2.1).
 	u.DeviceKeyFP = res.KeyFingerprint
 	_ = d.Store.UpdateUser(u)
