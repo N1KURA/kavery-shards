@@ -466,8 +466,11 @@ func (d *Deps) spawnScan(w http.ResponseWriter, r *http.Request, userID string) 
 	// Игрок активен — отметка в heatmap.
 	d.touchHeatmap(userID, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng})
 	// Сервер сам выбирает точку в кольце 150–500 м (клиент координаты
-	// спавна не задаёт, ТЗ п.4.3).
-	sp, err := d.Spawner.Create(userID, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng}, now)
+	// спавна не задаёт, ТЗ п.4.3). Точность фикса уходит в выбор точки:
+	// внешний радиус кольца уменьшается на 2×accuracy, чтобы реальное
+	// расстояние не выходило за 500 м радара (полевой баг «точка за
+	// пределами 500 м»).
+	sp, err := d.Spawner.Create(userID, model.GeoPoint{Lat: loc.Lat, Lng: loc.Lng}, now, loc.AccuracyM)
 	if err != nil {
 		code := http.StatusInternalServerError
 		cerr := ""
