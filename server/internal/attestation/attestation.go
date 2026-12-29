@@ -61,15 +61,17 @@ func fail(code string, http int, format string, args ...any) *Error {
 
 // Malicious — причины, за которые инкрементируется счётчик флагов
 // (ТЗ п.5.11, п.7). Остальные отказы — добросовестные (без флага).
-// impossible_speed — НЕ флаг (полевой баг eb68f59: шум GPS на живой ходьбе
-// давал 422 impossible_speed и shadowban после 3 подач): отказ 422 без
+// impossible_speed и no_movement — НЕ флаги (полевые баги 16b8e2f и
+// #123–#127: шум GPS на живой ходьбе и стояние у осколка давали 422
+// impossible_speed/no_movement и shadowban после 3 подач): отказ 422 без
 // флага; злостные телепорты внутри трассы ловит скачок >60 м за шаг, между
-// подачами — код teleport (последняя подтверждённая позиция).
+// подачами — код teleport (последняя подтверждённая позиция), подлог
+// координат при нулевом пути — mock_location/foreign_spawn/too_far.
 func Malicious(err error) bool {
 	switch CodeOf(err) {
 	case "trace_incomplete_not_allowed", "mock_location", "foreign_spawn",
 		"bad_device_attestation", "device_attestation_required",
-		"no_movement", "sensors_static", "teleport",
+		"sensors_static", "teleport",
 		"replay", "device_proof_required", "trace_too_short":
 		return true
 	}
@@ -219,7 +221,7 @@ func (s *Service) Submit(userID string, req Request, ip string) (*Result, error)
 	payload := req.SpawnID + "|" + traceHashDeclared
 	// Свежая TEE-аттестация обязательна на каждую подачу (ТЗ п.2.1: новый
 	// ключ под каждый challenge) — цепочка полностью проверяется ниже;
-	// «подпись тем же ключом или свежей TEE-аттестацией» (ТЗ п.2.2).
+	// «подпись тем же ключом или свежой TEE-аттестацией» (ТЗ п.2.2).
 	attRes, verr := s.teeCfg.Verify(req.DeviceAtt.CertChain, req.DeviceAtt.SignatureBase64, ch.Nonce, payload)
 	if verr != nil {
 		return nil, s.rejectAndFlag(u, sp, "bad_device_attestation",
