@@ -576,13 +576,13 @@ func TestFlaggerThreshold(t *testing.T) {
 	}
 	// Malicious-классификация.
 	for _, code := range []string{"trace_incomplete_not_allowed", "mock_location", "foreign_spawn",
-		"bad_device_attestation", "no_movement", "sensors_static", "teleport", "replay"} {
+		"bad_device_attestation", "sensors_static", "teleport", "replay"} {
 		if !Malicious(&Error{Code: code}) {
 			t.Fatalf("%s должен быть malicious", code)
 		}
 	}
 	for _, code := range []string{"too_far", "gps_inaccurate", "trace_timing", "rate_limited",
-		"point_mismatch", "impossible_speed"} {
+		"point_mismatch", "impossible_speed", "no_movement"} {
 		if Malicious(&Error{Code: code}) {
 			t.Fatalf("%s НЕ должен быть malicious (полевой баг: шум GPS не должен банить)", code)
 		}
