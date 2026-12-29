@@ -253,7 +253,7 @@ func TestBatcherFullCycle(t *testing.T) {
 	}
 	// Корень пересчитывается из листьев (публичная проверяемость).
 	// Порядок листьев — порядок создания (как в PendingAttestations);
-	// AttestationsByUser возвращает новыми первыми → разворачиваем.
+	// AttestationsByUser возвращает новые первыми → разворачиваем.
 	atts, _ := st.AttestationsByUser("player-batch", 10, 0)
 	var leaves []string
 	for i := len(atts) - 1; i >= 0; i-- {

@@ -552,7 +552,7 @@ func (d *Deps) scanDeviceProof(u *model.User, proof *model.DeviceProof) (*challe
 		return nil, nil, &codeErr{code: teeCode(verr), status: http.StatusForbidden, msg: verr.Error()}
 	}
 	// Привязка ключа обновляется свежей TEE-аттестацией (ТЗ п.2.2:
-	// «подписи тем же ключом или свежой TEE-аттестацией»; новый ключ
+	// «подписи тем же ключом или свежей TEE-аттестацией»; новый ключ
 	// на каждый challenge — ТЗ п.2.1).
 	u.DeviceKeyFP = res.KeyFingerprint
 	_ = d.Store.UpdateUser(u)
