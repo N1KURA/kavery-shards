@@ -1,6 +1,8 @@
 // Радар MVP-1 (ТЗ 4.1 + ТЗ «Радар — один режим»): круг, точки-осколки,
 // стрелка компаса, дистанция, «тепло/холодно», TTL, кнопка «Подписать» (<30 м).
-// Без карты (ТЗ 4.3).
+// Сам радар без карты (ТЗ 4.3); карта — ОТДЕЛЬНЫЙ экран MapScreen (кнопка
+// «Карта» в AppBar; запрос владельца 29.12: обходить депо/заборы по радару
+// не видно — на карте OSM здания видны, путь выбирается глазами).
 //
 // РЕЖИМ ОДИН (без смешивания — иначе двойной поворот):
 //   head-up  — компас достоверен: верх экрана = куда смотрит телефон;
@@ -35,6 +37,7 @@ import '../services/compass_service.dart';
 import '../services/device_attestation.dart';
 import '../services/radar_geometry.dart';
 import '../models.dart';
+import 'map_screen.dart';
 import 'onboarding_screen.dart';
 import 'profile_screen.dart';
 import 'signing_screen.dart';
@@ -323,6 +326,12 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
       appBar: AppBar(
         title: const Text('Kavery Shards'),
         actions: [
+          IconButton(
+            tooltip: 'Карта',
+            icon: const Icon(Icons.map_outlined),
+            onPressed: () => Navigator.of(context)
+                .push(MaterialPageRoute(builder: (_) => MapScreen(spawn: sp))),
+          ),
           IconButton(
             tooltip: 'Инструкция',
             icon: const Icon(Icons.info_outline),
