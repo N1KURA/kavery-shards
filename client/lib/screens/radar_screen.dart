@@ -329,8 +329,8 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
           IconButton(
             tooltip: 'Карта',
             icon: const Icon(Icons.map_outlined),
-            onPressed: () => Navigator.of(context)
-                .push(MaterialPageRoute(builder: (_) => MapScreen(spawn: sp))),
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => MapScreen(spawn: sp, initialPosition: _me))),
           ),
           IconButton(
             tooltip: 'Инструкция',

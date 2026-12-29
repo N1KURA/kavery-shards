@@ -33,7 +33,12 @@ double _worldY(double lat, int z) {
 
 class MapScreen extends StatefulWidget {
   final Spawn? spawn; // активный осколок; null — просто карта вокруг игрока
-  const MapScreen({super.key, this.spawn});
+  // Позиция от радара (радар держит свой GPS-поток — берём её СРАЗУ,
+  // без ожидания первого фикса собственного потока карты; полевой баг
+  // 29.12: «Ждём GPS-фикс…» на морозе, пока радар при этом показывает
+  // дистанцию).
+  final Position? initialPosition;
+  const MapScreen({super.key, this.spawn, this.initialPosition});
 
   @override
   State<MapScreen> createState() => _MapScreenState();
@@ -44,10 +49,19 @@ class _MapScreenState extends State<MapScreen> {
   StreamSubscription<Position>? _geo;
   int _zoom = 17; // ручной зум (кнопки +/−)
   bool _fit = true; // режим «вместить игрока и осколок в кадр»
+  bool _slow = false; // фикса нет 15 с — показать подсказку и «Обновить»
 
   @override
   void initState() {
     super.initState();
+    // СРАЗУ берём позицию радара (если была) — карта открывается мгновенно.
+    _me = widget.initialPosition;
+    if (_me == null) {
+      // Подсказка при долгом ожидании ТОЛЬКО если стартовали без фикса.
+      Timer(const Duration(seconds: 15), () {
+        if (mounted && _me == null) setState(() => _slow = true);
+      });
+    }
     _startGeo();
   }
 
@@ -57,13 +71,31 @@ class _MapScreenState extends State<MapScreen> {
     super.dispose();
   }
 
+  /// Точечный запрос свежего фикса (не поток): форсирует обновление
+  /// позиции, лимит 20 с — морозный холодный GPS не вешает карту навсегда.
+  void _requestFresh() {
+    Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 20),
+      ),
+    )
+        .then((p) {
+          if (mounted) setState(() => _me = p);
+        })
+        .catchError((_) {/* нет фикса — остаёмся на текущем/подсказке */});
+  }
+
   void _startGeo() {
     // Последний известный фикс — мгновенный первый кадр (поток уточнит).
     Geolocator.getLastKnownPosition().then((p) {
       if (mounted && p != null && _me == null) {
         setState(() => _me = p);
       }
-    });
+    }).catchError((_) {/* нет последней позиции — ждём поток/точечный */});
+    // Точечный запрос СРАЗУ: не полагаемся на первое срабатывание потока
+    // (второй параллельный поток может молчать, пока радар держит свой).
+    _requestFresh();
     _geo = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high, distanceFilter: 5),
@@ -90,10 +122,22 @@ class _MapScreenState extends State<MapScreen> {
                   return Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
-                      children: const [
-                        CircularProgressIndicator(),
-                        SizedBox(height: 12),
-                        Text('Ждём GPS-фикс…'),
+                      children: [
+                        const CircularProgressIndicator(),
+                        const SizedBox(height: 12),
+                        Text(_slow
+                            ? 'GPS-фикса нет уже 15 с — выйдите на открытое '
+                                'место или нажмите «Обновить»'
+                            : 'Ждём GPS-фикс…'),
+                        if (_slow)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: OutlinedButton.icon(
+                              onPressed: () => _requestFresh(),
+                              icon: const Icon(Icons.refresh),
+                              label: const Text('Обновить'),
+                            ),
+                          ),
                       ],
                     ),
                   );
