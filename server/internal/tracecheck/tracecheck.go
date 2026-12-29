@@ -121,7 +121,7 @@ func Validate(in Input) error {
 		if p.AccuracyM <= MaxAccuracyOutlierM && i != len(tr)-1 {
 			outliers++
 			if outliers > MaxAccuracyOutliers {
-				return reject("gps_inaccurate", "точка %d: accuracy %.1f м > %.0f (больше %d исключений)", i, p.AccuracyM, MaxAccuracyM, MaxAccuracyOutliers)
+				return reject("gps_inaccurate", "точка %d: accuracy %.1f м > %.0f (больше %d исключений)", i, p.AccuracyM, MaxAccuracyOutlierM, MaxAccuracyOutliers)
 			}
 			continue
 		}
