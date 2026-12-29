@@ -221,7 +221,7 @@ func (s *Service) Submit(userID string, req Request, ip string) (*Result, error)
 	payload := req.SpawnID + "|" + traceHashDeclared
 	// Свежая TEE-аттестация обязательна на каждую подачу (ТЗ п.2.1: новый
 	// ключ под каждый challenge) — цепочка полностью проверяется ниже;
-	// «подпись тем же ключом или свежой TEE-аттестацией» (ТЗ п.2.2).
+	// «подпись тем же ключом или свежей TEE-аттестацией» (ТЗ п.2.2).
 	attRes, verr := s.teeCfg.Verify(req.DeviceAtt.CertChain, req.DeviceAtt.SignatureBase64, ch.Nonce, payload)
 	if verr != nil {
 		return nil, s.rejectAndFlag(u, sp, "bad_device_attestation",
