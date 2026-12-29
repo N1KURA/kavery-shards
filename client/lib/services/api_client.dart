@@ -16,6 +16,7 @@
 // и ставит флаг — клиент не отправляет поле вовсе (ТЗ п.3).
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
@@ -26,15 +27,65 @@ import 'token_store.dart';
 /// Таймаут одного HTTP-запроса.
 const defaultRequestTimeout = Duration(seconds: 15);
 
+/// Максимум авто-повторов при сетевых сбоях (SocketException «Network is
+/// unreachable» errno 101 и т.п.). Полевой случай 29.12: после сброса
+/// мобильного радио первые секунды все соединения падают с errno 101 —
+/// без повтора игрок видел ошибку и был обязан жать «Повторить» вручную.
+const _maxNetworkRetries = 2;
+
 class ApiException implements Exception {
   final int statusCode;
   final String message;
   /// Машиночитаемый код ошибки сервера (trace_too_short, mock_location, …).
   final String code;
-  ApiException(this.statusCode, this.message, {this.code = ''});
+  /// Секунды до повторной попытки (429 spawn_cooldown / scan_rate_limit:
+  /// retry_after_sec + Retry-After от сервера) — обратный отсчёт в UI.
+  final int retryAfterSec;
+  ApiException(this.statusCode, this.message,
+      {this.code = '', this.retryAfterSec = 0});
 
   @override
   String toString() => 'ApiException($statusCode): $message';
+}
+
+/// Человекочитаемый текст любой ошибки для статуса на экране: сетевые
+/// исключения переводятся в понятную «Нет сети…», коды сервера — в подсказку
+/// (что делать), а не в сырой дамп класса исключения.
+String friendlyError(Object e) {
+  if (e is ApiException) {
+    switch (e.code) {
+      case 'spawn_cooldown':
+        final s = e.retryAfterSec > 0 ? e.retryAfterSec : 120;
+        return 'Cooldown: новый осколок появится через ~$s с '
+            '(пауза после предыдущего)';
+      case 'scan_rate_limit':
+        return 'Слишком часто: не чаще 1 скана в 15 с — подожди немного';
+      case 'gps_inaccurate':
+        return 'GPS слишком неточен (нужно ≤30 м) — '
+            'выйди на открытое место и подожди пару секунд';
+      case 'gps_stale':
+        return 'Нет свежего GPS-фикса — выйди на открытое место';
+      case 'no_candidates':
+        return 'Рядом не нашлось места для осколка — пройди немного и повтори';
+      case 'district_limit':
+        return 'В этом районе слишком много осколков за час — попробуй позже';
+      case 'shadowbanned':
+        return 'Сканы недоступны (проверка аккаунта)';
+    }
+    return e.message;
+  }
+  final s = e.toString();
+  if (s.contains('SocketException') ||
+      s.contains('Connection failed') ||
+      s.contains('Network is unreachable') ||
+      s.contains('Connection refused')) {
+    return 'Нет сети — проверь мобильные данные/Wi-Fi (если только что '
+        'включал авиарежим — сети нужен 10–20 с на подъём) и повтори';
+  }
+  if (s.contains('TimeoutException')) {
+    return 'Сервер не отвечает (таймаут) — попробуй ещё раз';
+  }
+  return s;
 }
 
 /// Доступ к API из глубины экранов без контекста.
@@ -246,7 +297,8 @@ class ApiClient {
       return null;
     }
     throw ApiException(resp.$1, resp.$2['error'] as String? ?? 'HTTP ${resp.$1}',
-        code: resp.$2['code'] as String? ?? '');
+        code: resp.$2['code'] as String? ?? '',
+        retryAfterSec: (resp.$2['retry_after_sec'] as num?)?.toInt() ?? 0);
   }
 
   Future<List<Spawn>> nearby({required GeoPoint at, double radius = 500}) async {
@@ -331,7 +383,8 @@ class ApiClient {
     }
     if (code == 409 && allowConflict) return <String, dynamic>{};
     throw ApiException(code, out['error'] as String? ?? 'HTTP $code',
-        code: out['code'] as String? ?? '');
+        code: out['code'] as String? ?? '',
+        retryAfterSec: (out['retry_after_sec'] as num?)?.toInt() ?? 0);
   }
 
   /// _raw — низкоуровневый вызов: (status, decoded body).
@@ -351,11 +404,13 @@ class ApiClient {
       req.headers['Authorization'] = 'Bearer $token';
     }
     if (body != null) req.body = jsonEncode(body);
-    final resp = await _http
-        .send(req)
-        .then((r) => r.stream.bytesToString().then((t) => (r, t)))
-        .timeout(defaultRequestTimeout);
-    final (httpResponse, text) = resp;
+
+    // Сетевой авто-повтор (полевой случай 29.12, errno 101): сразу после
+    // сброса мобильного радио соединения пару секунд падают с «Network is
+    // unreachable». Повторяем ТОЛЬКО connect-фазу (сервер гарантированно не
+    // получил запрос) и таймауты GET (чтение безопасно повторить). POST с
+    // потерянным ответом не повторяем — сервер мог уже обработать запрос.
+    final (httpResponse, text) = await _sendWithRetry(req);
     final code = httpResponse.statusCode;
     Map<String, dynamic> out = {};
     if (text.isNotEmpty) {
@@ -366,5 +421,38 @@ class ApiClient {
       }
     }
     return (code, out);
+  }
+
+  /// Отправка с авто-повтором при сетевых сбоях (см. _raw).
+  Future<(http.StreamedResponse, String)> _sendWithRetry(http.Request req) async {
+    var attempt = 0;
+    while (true) {
+      attempt++;
+      try {
+        final r = await _http.send(req).timeout(defaultRequestTimeout);
+        final text =
+            await r.stream.bytesToString().timeout(defaultRequestTimeout);
+        return (r, text);
+      } on SocketException {
+        // Соединение не установлено — сервер запрос не получил: можно повторить.
+        if (attempt > _maxNetworkRetries) rethrow;
+      } on http.ClientException catch (e) {
+        // http-пакет оборачивает connect-ошибки в ClientException; повторяем
+        // connect-фазу для всех запросов, обрыв чтения — только для GET.
+        final connectPhase = e.message.contains('Failed host lookup') ||
+            e.message.contains('Connection refused') ||
+            e.message.contains('Connection failed') ||
+            e.message.contains('Network is unreachable') ||
+            e.message.contains('Connection reset');
+        if (attempt > _maxNetworkRetries ||
+            (req.method != 'GET' && !connectPhase)) {
+          rethrow;
+        }
+      } on TimeoutException {
+        // Таймаут: GET безопасно повторить (чтение), POST — нет.
+        if (attempt > _maxNetworkRetries || req.method != 'GET') rethrow;
+      }
+      await Future.delayed(Duration(milliseconds: 700 * attempt));
+    }
   }
 }

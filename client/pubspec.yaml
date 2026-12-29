@@ -17,6 +17,13 @@ dependencies:
   shared_preferences: ^2.2.3 # device_id + токены сессии (финальный список п.2:
                              # flutter_secure_storage убран — падал/терял токен
                              # на Android; TokenStore = prefs + память)
+  flutter_map: ^8.1.1        # карта (запрос владельца 29.12: настоящая карта
+                             # вместо самописного тайл-вьюера): тайлы CARTO Dark
+                             # (тёмная тема, без API-ключей), жесты пан/зум,
+                             # вращение по компасу как на радаре, слои-маркеры,
+                             # маршрут (OSRM routed-foot). Чистый Dart — без
+                             # NDK/jni (ограничение сборки ТЗ сохраняется).
+  latlong2: ^0.9.1           # LatLng для flutter_map (он не реэкспортирует).
   # flutter_compass: ^0.8.0 — ТРЕБУЕТ NDK/CMake (jni); в песочнице отключён:
   # раскомментируйте для release-сборки на машине с Android NDK.
 
