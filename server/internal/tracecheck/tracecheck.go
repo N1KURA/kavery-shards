@@ -27,14 +27,21 @@ const (
 	MaxAccuracyM        = 30.0 // каждая точка (до 2 точек-исключений ≤40)
 	MaxAccuracyOutlierM = 40.0
 	MaxAccuracyOutliers = 2
-	MinStepSpeedMS      = 0.2 // скорость каждого шага: 0.2–2.8 м/с
-	MaxStepSpeedMS      = 2.8
+	// Скорость по СЫРЫМ 250-мс шагам НЕ проверяется (полевой баг eb68f59:
+	// 1 Гц GPS + шум ±10–20 м давал 40–80 м/с фиктивной скорости на каждом
+	// скачке фикса — 422 impossible_speed на живой ходьбе, 3 флага →
+	// shadowban). Вместо неё: правдоподобный максимум смещения за шаг с
+	// допуском на ошибку GPS, счётчик выбросов и средняя скорость окна.
+	MaxStepSpeedMS      = 2.8  // правдоподобная скорость пешехода (в допуске шага)
+	MaxStepJumpM        = 60.0 // жёсткий потолок скачка за шаг — телепорт-масштаб
+	GpsNoiseBudget      = 1.5  // допуск шага: ×сумма accuracy двух точек
+	MaxGpsNoiseSteps    = 4    // шагов-выбросов сверх правдоподобия (больше — шум, отказ)
+	MaxWindowSpeedMS    = 3.0  // средняя скорость окна (первая→последняя), база
 	MinPathM            = 5.0  // суммарный путь ≥5 м
 	MaxFinalFromSpawnM  = 30.0 // финальная точка ≤30 м от осколка
 	MinApproachM        = 5.0  // приближение ≥5 м, если стартовали дальше 35 м
 	ApproachStartM      = 35.0
 	MaxDisplacementM    = 40.0 // |первая—последняя| ≤40 м
-	MaxStepJumpM        = 35.0 // нет скачков >35 м за один шаг
 	MaxConfirmedSpeedMS = 25.0 // к последней подтверждённой позиции
 	AccMinMS2           = 5.0  // коридор модуля ускорения
 	AccMaxMS2           = 14.0
@@ -42,7 +49,9 @@ const (
 	AccStdMin           = 0.25 // разброс акселерометра живого движения
 	MinMovingPathM      = 3.0  // порог «движение» для проверки acc_std
 	GyroMagStdMin       = 0.01 // не константный поток датчика
-	MaxHeadingStepDeg   = 60.0 // поворот за шаг (кроме wrap-around)
+	// Поворот за шаг: GPS-heading обновляется дискретно (~1 Гц) — разворот
+	// на перекрёстке приходит ОДНИМ скачком; 150° — верхний sanity.
+	MaxHeadingStepDeg = 150.0
 )
 
 // Error — отказ с кодом (код попадает в HTTP-ответ и reject_reason).
@@ -125,23 +134,40 @@ func Validate(in Input) error {
 		return reject("gps_inaccurate", "финальная точка: accuracy %.1f м > %.0f", last.AccuracyM, MaxAccuracyM)
 	}
 
-	// ── 5.6 GPS-геометрия ──
+	// ── 5.6 GPS-геометрия (шум-толерантная) ──
+	// Скорость по сырым шагам не считается (см. комментарий к константам).
+	// Вместо неё:
+	//   • скачок >MaxStepJumpM за один шаг — телепорт, отказ сразу;
+	//   • шаг-выброс: смещение выше правдоподобного максимума
+	//     MaxStepSpeedMS×dt + GpsNoiseBudget×(acc_a+acc_b); таких шагов
+	//     больше MaxGpsNoiseSteps — трасса целиком шум, отказ;
+	//   • путь для no_movement копится с потолком правдоподобия на шаг —
+	//     шум GPS не накручивает «движение» (стояние с шумом всё ещё может
+	//     набрать путь, его ловят датчики — std acc/gyro — и nullifier).
 	path := 0.0
+	noiseSteps := 0
 	for i := 1; i < len(tr); i++ {
 		a := model.GeoPoint{Lat: tr[i-1].Lat, Lng: tr[i-1].Lng}
 		b := model.GeoPoint{Lat: tr[i].Lat, Lng: tr[i].Lng}
 		d := geo.DistanceM(a, b)
-		path += d
 		dt := float64(tr[i].TMS-tr[i-1].TMS) / 1000.0
 		if dt <= 0 {
 			return reject("trace_timing", "нулевой dt в точке %d", i)
 		}
-		v := d / dt
-		if v < MinStepSpeedMS || v > MaxStepSpeedMS {
-			return reject("impossible_speed", "скорость %.2f м/с на шаге %d вне [%.1f,%.1f]", v, i, MinStepSpeedMS, MaxStepSpeedMS)
-		}
+		plausible := MaxStepSpeedMS*dt + GpsNoiseBudget*(tr[i-1].AccuracyM+tr[i].AccuracyM)
 		if d > MaxStepJumpM {
-			return reject("impossible_speed", "скачок %.1f м за один шаг (%d)", d, i)
+			return reject("impossible_speed", "скачок %.1f м за один шаг (%d) — телепорт", d, i)
+		}
+		if d > plausible {
+			noiseSteps++
+			if noiseSteps > MaxGpsNoiseSteps {
+				return reject("impossible_speed",
+					"GPS-скачков %d из %d шагов — трасса не похожа на живой трек",
+					noiseSteps, len(tr)-1)
+			}
+			path += plausible
+		} else {
+			path += d
 		}
 	}
 	if path < MinPathM {
@@ -149,8 +175,16 @@ func Validate(in Input) error {
 	}
 	first := model.GeoPoint{Lat: tr[0].Lat, Lng: tr[0].Lng}
 	last := model.GeoPoint{Lat: tr[len(tr)-1].Lat, Lng: tr[len(tr)-1].Lng}
-	if dfl := geo.DistanceM(first, last); dfl > MaxDisplacementM {
+	dfl := geo.DistanceM(first, last)
+	if dfl > MaxDisplacementM {
 		return reject("trace_displacement", "расстояние первая—последняя %.1f м > %.0f", dfl, MaxDisplacementM)
+	}
+	// Средняя скорость окна с допуском на точность крайних точек: отсекает
+	// только скорость заметно выше шумового бюджета (плавную езду); шум
+	// ±10–20 м за окно 3–5 с иначе топит любую пороговую проверку.
+	durS := float64(duration) / 1000.0
+	if v := dfl / durS; v > MaxWindowSpeedMS+(tr[0].AccuracyM+tr[len(tr)-1].AccuracyM)/durS {
+		return reject("impossible_speed", "средняя скорость %.1f м/с за %.1f с — не пешеход", v, durS)
 	}
 	dFirst := geo.DistanceM(first, in.Spawn)
 	dLast := geo.DistanceM(last, in.Spawn)
@@ -220,7 +254,8 @@ func checkGyroMag(tr []model.SensorSample) error {
 	return nil
 }
 
-// checkHeading — heading_deg ∈ [0,360), поворот за шаг ≤60° (кроме wrap).
+// checkHeading — heading_deg ∈ [0,360), поворот за шаг ≤150° (GPS-heading
+// обновляется дискретно ~1 Гц — разворот приходит одним скачком).
 func checkHeading(tr []model.SensorSample) error {
 	prev := tr[0].HeadingDeg
 	if prev < 0 || prev >= 360 {

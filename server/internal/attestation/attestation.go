@@ -1,14 +1,3 @@
-// Package attestation — Attestation Service (ТЗ «закрыть читерство» п.5):
-// полный конвейер проверок в фиксированном порядке:
-//
-//	JWT (router) → challenge → spawn/владелец → TEE-аттестация APK →
-//	trace_incomplete → трасса (структура/геометрия/датчики) → mock →
-//	nullifier/rate limit → успех (challenge потреблён, спавн claimed,
-//	balance, payout только при verified) / отказ (rejected, без баланса).
-//
-// Ни одно поле клиента не является доказательством: подпись TEE-ключа,
-// цепочка Google Hardware Attestation и формализованные правила трассы —
-// единственные основания для награды и выплаты KERY.
 package attestation
 
 import (
@@ -72,11 +61,15 @@ func fail(code string, http int, format string, args ...any) *Error {
 
 // Malicious — причины, за которые инкрементируется счётчик флагов
 // (ТЗ п.5.11, п.7). Остальные отказы — добросовестные (без флага).
+// impossible_speed — НЕ флаг (полевой баг eb68f59: шум GPS на живой ходьбе
+// давал 422 impossible_speed и shadowban после 3 подач): отказ 422 без
+// флага; злостные телепорты внутри трассы ловит скачок >60 м за шаг, между
+// подачами — код teleport (последняя подтверждённая позиция).
 func Malicious(err error) bool {
 	switch CodeOf(err) {
 	case "trace_incomplete_not_allowed", "mock_location", "foreign_spawn",
 		"bad_device_attestation", "device_attestation_required",
-		"impossible_speed", "no_movement", "sensors_static", "teleport",
+		"no_movement", "sensors_static", "teleport",
 		"replay", "device_proof_required", "trace_too_short":
 		return true
 	}
