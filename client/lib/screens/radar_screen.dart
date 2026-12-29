@@ -51,8 +51,9 @@ class RadarScreen extends StatefulWidget {
 class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
   Position? _me;
   Spawn? _spawn; // активный осколок от /spawns/scan + /nearby
-  double? _distance;
+  double? _distance; // МЕДИАНА последних дистанций (анти-дребезг GPS)
   double? _bearing; // геодезический азимут на осколок, 0..360
+  final List<double> _distHist = <double>[]; // сырые дистанции (окно 5 фиксов)
   CompassReading? _compass;
   int _rotation = 0; // Surface rotation 0..3 (portrait/landscape)
   Timer? _tick;
@@ -216,6 +217,7 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
         _spawn = spawn;
         _error = '';
         _phase = SessionPhase.ok;
+        _distHist.clear(); // новый осколок — история дистанций заново
       });
       _recalcTarget();
       _ensureTick();
@@ -265,16 +267,28 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
   }
 
   /// Пересчёт дистанции и геодезического bearing до осколка (0..360).
+  /// Дистанция — МЕДИАНА последних 5 сырых значений: GPS у телефона шумит
+  /// с амплитудой ±10–30 м, на её фоне шаг пешехода 5–10 м — «иду к точке,
+  /// а расстояние растёт». Медиана давит одиночные выбросы, но живо
+  /// реагирует на реальное движение. Азимут — от сырого фикса (направление
+  /// важно показывать сразу).
   void _recalcTarget() {
     final me = _me;
     final sp = _spawn;
     if (me == null || sp == null) {
       _distance = null;
       _bearing = null;
+      _distHist.clear();
       return;
     }
-    _distance = Geolocator.distanceBetween(
+    final raw = Geolocator.distanceBetween(
         me.latitude, me.longitude, sp.point.lat, sp.point.lng);
+    _distHist.add(raw);
+    if (_distHist.length > 5) {
+      _distHist.removeRange(0, _distHist.length - 5);
+    }
+    final sorted = List<double>.of(_distHist)..sort();
+    _distance = sorted[sorted.length ~/ 2];
     _bearing = RadarGeometry.bearingDeg(
         me.latitude, me.longitude, sp.point.lat, sp.point.lng);
   }
@@ -363,9 +377,13 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
               ),
             ),
             if (sp != null) ...[
+              // Точность фикса рядом с дистанцией: «490 м (±17 м)» — видно,
+              // почему счётчик дрожит и почему «иду — растёт» при шуме GPS.
               Text(distance == null
                   ? 'Определяем позицию…'
-                  : '${distance.toStringAsFixed(0)} м · ${warm ? "тепло" : "холодно"}'),
+                  : '${distance! > 500 ? "500+" : distance.toStringAsFixed(0)} м'
+                      '${_me == null ? "" : " (±${_me!.accuracy.toStringAsFixed(0)} м)"}'
+                      ' · ${warm ? "тепло" : "холодно"}'),
               Text(
                   'TTL: ${sp.ttlSeconds} с · награда: ${(sp.reward / 1e6).toStringAsFixed(1)} монет'),
               // Предупреждение при приближении к дороге (ТЗ 4.3) — упрощённый
