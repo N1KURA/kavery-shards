@@ -1,7 +1,7 @@
 // Подписание (ТЗ 4.1 + ТЗ «закрыть читерство» п.5/п.10):
-// mock/датчики-гейт → attestations/challenge → СБОР ТРАССЫ 12–20 точек
-// (250 мс, окно 2.5–5 с, подсказка двигаться к осколку) → TEE-аттестация →
-// отправка → результат.
+// mock/датчики-гейт → ЖДЁМ ТОЧНЫЙ GPS → attestations/challenge → СБОР
+// ТРАССЫ 12–20 точек (250 мс, окно 2.5–5 с, подсказка двигаться к осколку)
+// → TEE-аттестация → отправка → результат.
 //
 //   • сбор трассы стартует ПОСЛЕ получения challenge (привязан user+spawn);
 //   • «Готово» без кнопки отмены (отменять нечего); при отказе — причина
@@ -10,6 +10,8 @@
 //     новым сбором (повторный заход с радара);
 //   • trace_incomplete не существует: при любой ошибке сбора подача не
 //     отправляется вовсе (ТЗ п.3).
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -30,6 +32,7 @@ class SigningScreen extends StatefulWidget {
 
 enum _Stage {
   checking,  // mock/датчики/TEE-гейт
+  gpsWait,   // ждём ТОЧНЫЙ GPS-фикс (≤20 м) ДО challenge — полевой случай 29.12
   challenge, // attestations/challenge
   recording, // сбор трассы 12–20 точек
   attesting, // TEE-ключ + отправка
@@ -42,6 +45,7 @@ class _SigningScreenState extends State<SigningScreen> {
   String _result = '';
   SensorTraceCollector? _collector;
   int _recordedPoints = 0;
+  String _gpsWaitInfo = ''; // живой прогресс ожидания: «сейчас ±N м»
 
   @override
   void initState() {
@@ -57,6 +61,54 @@ class _SigningScreenState extends State<SigningScreen> {
 
   /// TTL-гейт: осколок догорел — не тратим ни секунды на сбор трассы.
   bool get _expired => widget.spawn.ttlSeconds <= 0;
+
+  /// Ждём точный GPS-фикс (≤[traceMaxFixAccuracyM] м), максимум 45 с.
+  /// Последний известный фикс — мгновенный старт, если он свежий и точный;
+  /// иначе стрим с живым прогрессом «сейчас ±N м» в статусе.
+  Future<Position> _waitForAccurateFix() async {
+    try {
+      final last = await Geolocator.getLastKnownPosition();
+      if (last != null &&
+          last.accuracy <= traceMaxFixAccuracyM &&
+          DateTime.now().difference(last.timestamp).inMinutes < 2) {
+        return last;
+      }
+    } catch (_) {/* нет последней позиции — ждём стрим */}
+    final completer = Completer<Position>();
+    StreamSubscription<Position>? sub;
+    Timer? timeout;
+    sub = Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high, distanceFilter: 0),
+    ).listen((p) {
+      if (completer.isCompleted) return;
+      if (p.accuracy <= traceMaxFixAccuracyM) {
+        completer.complete(p);
+      } else if (mounted) {
+        setState(() =>
+            _gpsWaitInfo = 'сейчас ±${p.accuracy.toStringAsFixed(0)} м');
+      }
+    }, onError: (Object e) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+            TraceException('gps_unavailable', 'GPS-стрим недоступен: $e'));
+      }
+    });
+    timeout = Timer(const Duration(seconds: 45), () {
+      if (!completer.isCompleted) {
+        completer.completeError(TraceException(
+            'gps_inaccurate',
+            'за 45 с не дождались точного GPS-фикса '
+            '(нужно ≤${traceMaxFixAccuracyM.toStringAsFixed(0)} м)'));
+      }
+    });
+    try {
+      return await completer.future;
+    } finally {
+      await sub.cancel();
+      timeout.cancel();
+    }
+  }
 
   void _fail(String msg, {_Stage stage = _Stage.failed}) {
     if (!mounted) return;
@@ -95,7 +147,25 @@ class _SigningScreenState extends State<SigningScreen> {
       return;
     }
 
-    // Этап 2: attestations/challenge (привязан user+spawn) — сбор трассы
+    // Этап 2 (полевой случай 29.12): ждём ТОЧНЫЙ GPS ДО запроса challenge.
+    // Трассе нужны фиксы ≤20 м, серверу — финальная точка ≤30 м. Раньше
+    // challenge запрашивался сразу: при «холодном»/шумном GPS сбор умирал
+    // (gps_stale/too_far) и попытка сгорала — приходилось выходить с экрана
+    // и заходить заново. Теперь до challenge дожидаемся качественного
+    // фикса (лимит 45 с) — попытки не сгорают на плохом GPS.
+    setState(() => _stage = _Stage.gpsWait);
+    Position goodFix;
+    try {
+      goodFix = await _waitForAccurateFix();
+    } on TraceException catch (e) {
+      _fail(_traceErrorText(e.code, e.message));
+      return;
+    } catch (e) {
+      _fail('Ожидание GPS не удалось: $e');
+      return;
+    }
+
+    // Этап 3: attestations/challenge (привязан user+spawn) — сбор трассы
     // стартует ПОСЛЕ его получения (ТЗ п.5.1).
     setState(() => _stage = _Stage.challenge);
     final api = ApiClientHolder.instance!;
@@ -118,12 +188,14 @@ class _SigningScreenState extends State<SigningScreen> {
       return;
     }
 
-    // Этап 3: сбор трассы 12–20 точек (250 мс, окно 2.5–5 с).
+    // Этап 4: сбор трассы 12–20 точек (250 мс, окно 2.5–5 с). Старт — свежий
+    // точный фикс из gpsWait (не старый радарный): у трассы и сервера
+    // «честная» стартовая опора.
     setState(() => _stage = _Stage.recording);
     final collector = SensorTraceCollector(
-      startLat: widget.myPosition?.latitude,
-      startLng: widget.myPosition?.longitude,
-      startAccuracyM: widget.myPosition?.accuracy ?? 30,
+      startLat: goodFix.latitude,
+      startLng: goodFix.longitude,
+      startAccuracyM: goodFix.accuracy,
     );
     _collector = collector;
     TraceResult trace;
@@ -146,7 +218,7 @@ class _SigningScreenState extends State<SigningScreen> {
       return;
     }
 
-    // Этап 4: TEE-аттестация + отправка (challenge_id + trace_hash +
+    // Этап 5: TEE-аттестация + отправка (challenge_id + trace_hash +
     // device_attestation, ТЗ п.5/п.9).
     setState(() => _stage = _Stage.attesting);
     try {
@@ -185,6 +257,9 @@ class _SigningScreenState extends State<SigningScreen> {
       case 'gps_stale':
       case 'gps_unavailable':
         return 'Нет сигнала GPS — выйдите на открытое место и попробуйте снова';
+      case 'gps_inaccurate':
+        return 'GPS слишком неточен — выйдите на открытое место и попробуйте '
+            'ещё раз (с радара)';
       case 'sensors_unavailable':
         return 'Датчики недоступны — подписание невозможно';
       case 'trace_too_short':
@@ -244,6 +319,16 @@ class _SigningScreenState extends State<SigningScreen> {
             const SizedBox(height: 24),
             Text(_label, style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 8),
+            if (_stage == _Stage.gpsWait) ...[
+              Text(
+                _gpsWaitInfo.isEmpty
+                    ? 'Нужен точный GPS-фикс (≤20 м) — выйди на открытое место'
+                    : 'Сейчас $_gpsWaitInfo — нужно ≤20 м. Выйди на открытое место',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.amberAccent),
+              ),
+              const SizedBox(height: 8),
+            ],
             if (_stage == _Stage.recording)
               Text(
                 'Идёт запись трассы ($_recordedPoints/$traceTargetPoints точек): '
@@ -276,6 +361,7 @@ class _SigningScreenState extends State<SigningScreen> {
   String get _label {
     switch (_stage) {
       case _Stage.checking:  return 'Проверка устройства…';
+      case _Stage.gpsWait:   return 'Ждём точный GPS-фикс…';
       case _Stage.challenge: return 'Запрос challenge…';
       case _Stage.recording: return 'Запись трассы движения…';
       case _Stage.attesting: return 'Аттестация устройства и отправка…';

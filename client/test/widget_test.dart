@@ -28,9 +28,11 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     TokenStore.resetForTests();
     await tester.pumpWidget(const ShardsApp());
-    // Сессия (register на SHARDS_URL=http://127.0.0.1:9) падает мгновенно;
-    // даём FutureBuilder и attach-фьючу дожить (несколько pumps).
-    for (var i = 0; i < 10 && find.text('Повторить').evaluate().isEmpty; i++) {
+    // Сессия (register на SHARDS_URL=http://127.0.0.1:9) падает быстро, но
+    // НЕ мгновенно: сетевой авто-повтор соединения (errno 101-контур) даёт
+    // паузы 700+1400 мс на каждый из двух запросов (challenge+register);
+    // даём FutureBuilder и attach-фьюче дожить (несколько pumps).
+    for (var i = 0; i < 30 && find.text('Повторить').evaluate().isEmpty; i++) {
       await tester.pump(const Duration(milliseconds: 200));
     }
     expect(find.text('Повторить'), findsOneWidget);
