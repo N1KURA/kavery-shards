@@ -242,7 +242,7 @@ func (s *Service) Submit(userID string, req Request, ip string) (*Result, error)
 	}
 
 	// ── 6. трасса: структура, GPS-геометрия, датчики (ТЗ п.5.5–5.7) ──
-	lastConfirmedPoint, lastConfirmedAt, hasLast := s.cache.LastLocation(userID)
+	lastConfirmedPoint, _, lastConfirmedAt, hasLast := s.cache.LastLocation(userID)
 	tcv := tracecheck.Input{Trace: req.SensorTrace, Spawn: sp.Point}
 	if hasLast {
 		tcv.LastConfirmed = &lastConfirmedPoint
@@ -341,7 +341,7 @@ func (s *Service) Submit(userID string, req Request, ip string) (*Result, error)
 		return nil, err
 	}
 	// Последняя подтверждённая позиция (анти-телепорт; только кэш, не БД).
-	_ = s.cache.RememberLocation(userID, lastPoint, now)
+	_ = s.cache.RememberLocation(userID, lastPoint, last.AccuracyM, now)
 
 	// Выплата KERY — только за проверенную аттестацию (ТЗ п.6.1):
 	// verified=true, флаги пусты, mock=false, trace_incomplete=false —
