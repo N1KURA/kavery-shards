@@ -226,8 +226,9 @@ func TestTraceTooShort(t *testing.T) {
 	}
 }
 
-// ── 4. Одинаковые координаты → impossible_speed; константный accel →
-// sensors_static (ТЗ п.11.3) ──
+// ── 4. Одинаковые координаты → no_movement; константный accel →
+// sensors_static (ТЗ п.11.3; impossible_speed за повтор фикса больше
+// не ставится — шум-толерантная геометрия) ──
 
 func TestNoMovementAndStaticSensors(t *testing.T) {
 	e := newEnv(t)
@@ -245,6 +246,12 @@ func TestNoMovementAndStaticSensors(t *testing.T) {
 	_, err := e.svc.Submit("player-1", req, "ip")
 	if CodeOf(err) != "impossible_speed" && CodeOf(err) != "no_movement" {
 		t.Fatalf("стояние: %v", err)
+	}
+	// Стояние не должно ставить флаг (шум GPS/медленное движение — не malicious;
+	// impossible_speed и no_movement в этом сценарии без бана).
+	u, _ := e.st.UserByID("player-1")
+	if u.AttemptFlags != 0 {
+		t.Fatalf("стояние не должно флагаться, флаги: %d %v", u.AttemptFlags, u.Flags)
 	}
 
 	e.retire(sp)
@@ -264,7 +271,8 @@ func TestNoMovementAndStaticSensors(t *testing.T) {
 	}
 }
 
-// ── 5. Прыжок 100 м за шаг → impossible_speed/teleport (ТЗ п.11.4) ──
+// ── 5. Прыжок 100 м за шаг → impossible_speed/teleport (ТЗ п.11.4);
+// отказ БЕЗ флага — impossible_speed не malicious (полевой баг eb68f59) ──
 
 func TestImpossibleSpeed(t *testing.T) {
 	e := newEnv(t)
@@ -279,6 +287,10 @@ func TestImpossibleSpeed(t *testing.T) {
 	_, err := e.svc.Submit("player-1", req, "ip")
 	if CodeOf(err) != "impossible_speed" && CodeOf(err) != "trace_displacement" {
 		t.Fatalf("прыжок: %v", err)
+	}
+	u, _ := e.st.UserByID("player-1")
+	if u.AttemptFlags != 0 {
+		t.Fatalf("impossible_speed не должен флагаться, флаги: %d %v", u.AttemptFlags, u.Flags)
 	}
 }
 
@@ -564,14 +576,15 @@ func TestFlaggerThreshold(t *testing.T) {
 	}
 	// Malicious-классификация.
 	for _, code := range []string{"trace_incomplete_not_allowed", "mock_location", "foreign_spawn",
-		"bad_device_attestation", "impossible_speed", "no_movement", "sensors_static", "teleport", "replay"} {
+		"bad_device_attestation", "no_movement", "sensors_static", "teleport", "replay"} {
 		if !Malicious(&Error{Code: code}) {
 			t.Fatalf("%s должен быть malicious", code)
 		}
 	}
-	for _, code := range []string{"too_far", "gps_inaccurate", "trace_timing", "rate_limited", "point_mismatch"} {
+	for _, code := range []string{"too_far", "gps_inaccurate", "trace_timing", "rate_limited",
+		"point_mismatch", "impossible_speed"} {
 		if Malicious(&Error{Code: code}) {
-			t.Fatalf("%s НЕ должен быть malicious", code)
+			t.Fatalf("%s НЕ должен быть malicious (полевой баг: шум GPS не должен банить)", code)
 		}
 	}
 }
