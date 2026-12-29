@@ -64,6 +64,17 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
   SessionPhase _phase = SessionPhase.waiting;
   String _error = '';
   LocationPermission? _permission;
+  // Single-flight _refresh: геопоток дёргает обновление на каждом фиксе —
+  // без защиты параллельные refresh давали дубли «challenge+scan» и 409
+  // spawn_already_active (полевой лог 29.12).
+  bool _refreshing = false;
+  // Пауза до нового скана (429 spawn_cooldown/scan_rate_limit с
+  // retry_after_sec): честный обратный отсчёт вместо красной ошибки.
+  DateTime? _cooldownUntil;
+  // Информационный статус-гейт («ждём точный GPS…», «cooldown…») — не ошибка:
+  // красным показываем только реальный сбой (полевой скрин 29.12: TTL 0 +
+  // сырая ошибка 422 gps_inaccurate рядом с живым осколком сбивали с толку).
+  String? _gate;
 
   @override
   void initState() {
@@ -109,15 +120,45 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
     }
   }
 
-  /// Периодический тик для обратного отсчёта TTL активного осколка.
+  /// Периодический тик: обратный отсчёт TTL осколка и cooldown скана.
   void _ensureTick() {
-    if (_spawn != null && _tick == null) {
-      _tick =
-          Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
-    } else if (_spawn == null && _tick != null) {
+    final need = _spawn != null || _cooldownUntil != null;
+    if (need && _tick == null) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
+    } else if (!need && _tick != null) {
       _tick?.cancel();
       _tick = null;
     }
+  }
+
+  /// Секундный тик. Полевой баг 29.12 («TTL: 0 с» зомби): при истечении
+  /// осколка раньше сбрасывали только по ответу nearby — теперь сброс
+  /// мгновенный, тут же ищем новый (cooldown покажет честный отсчёт).
+  void _onTick() {
+    if (!mounted) return;
+    final sp = _spawn;
+    if (sp != null && sp.ttlSeconds <= 0) {
+      _spawn = null;
+      _distance = null;
+      _bearing = null;
+      _distHist.clear();
+      _recalcTarget();
+      setState(() {});
+      _refresh();
+      _ensureTick();
+      return;
+    }
+    // Cooldown истёк — скан сразу, не ждём следующий GPS-фикс.
+    if (_spawn == null &&
+        _cooldownUntil != null &&
+        !DateTime.now().isBefore(_cooldownUntil!)) {
+      _cooldownUntil = null;
+      setState(() {});
+      _refresh();
+      _ensureTick();
+      return;
+    }
+    setState(() {});
   }
 
   /// Геопоток: ошибки (нет разрешения/плагина) не роняют радар.
@@ -171,12 +212,24 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _phase = SessionPhase.error;
-        _error = '$e';
+        _error = friendlyError(e);
       });
     }
   }
 
   Future<void> _refresh() async {
+    // Single-flight: не даём двум refresh выполняться параллельно
+    // (дубли scan/challenge и 409 в полевом логе 29.12).
+    if (_refreshing) return;
+    _refreshing = true;
+    try {
+      await _refreshNow();
+    } finally {
+      _refreshing = false;
+    }
+  }
+
+  Future<void> _refreshNow() async {
     final me = _me;
     if (me == null) return;
     final session = context.read<Session>();
@@ -214,11 +267,40 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
           break;
         }
       }
-      spawn ??= await _scanWithIntegrity(session.api, me);
+      if (spawn == null) {
+        // Гейт точности СКАНА: сервер отклоняет 422 gps_inaccurate при
+        // accuracy > 30 м (античит, ТЗ п.4.3). Не тратим challenge и
+        // TEE-ключ впустую и не пугаем красной ошибкой — просто ждём
+        // следующий точный фикс (стрим сам дёрнет _refresh), объясняя
+        // игроку причину (полевой скрин 29.12: ±287 м → 422).
+        if (me.accuracy > 30) {
+          if (!mounted) return;
+          setState(() {
+            _gate = 'Ждём точный GPS-фикс: сейчас ±${me.accuracy.toStringAsFixed(0)} м '
+                '(нужно ≤30 м) — выйди на открытое место';
+            _error = '';
+          });
+          return;
+        }
+        // Cooldown после предыдущего осколка: скан не долбим — отсчёт.
+        final now = DateTime.now();
+        if (_cooldownUntil != null && now.isBefore(_cooldownUntil!)) {
+          if (!mounted) return;
+          setState(() {
+            _gate =
+                'Cooldown: новый осколок через ${_cooldownUntil!.difference(now).inSeconds} с';
+            _error = '';
+          });
+          return;
+        }
+        spawn = await _scanWithIntegrity(session.api, me);
+      }
       if (!mounted) return;
       setState(() {
         _spawn = spawn;
         _error = '';
+        _gate = null;
+        _cooldownUntil = null;
         _phase = SessionPhase.ok;
         _distHist.clear(); // новый осколок — история дистанций заново
       });
@@ -228,8 +310,26 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
       // Ошибка запроса (в т.ч. 401 после авто-повтора): показываем статус
       // и кнопку «Повторить», радар продолжает работать.
       if (!mounted) return;
+      // 429 с retry_after_sec — информационная пауза, не ошибка: показываем
+      // обратный отсчёт (полевой случай 29.12: после TTL 0 радар долбил
+      // сканы в cooldown и показывал сырую «ApiException(429)»).
+      if (e is ApiException &&
+          (e.code == 'spawn_cooldown' || e.code == 'scan_rate_limit')) {
+        final sec = e.retryAfterSec > 0
+            ? e.retryAfterSec
+            : (e.code == 'spawn_cooldown' ? 120 : 15);
+        setState(() {
+          _cooldownUntil = DateTime.now().add(Duration(seconds: sec));
+          _gate = e.code == 'spawn_cooldown'
+              ? 'Cooldown: новый осколок через $sec с'
+              : 'Пауза: не чаще 1 скана в 15 с — жди $sec с';
+          _error = '';
+        });
+        _ensureTick();
+        return;
+      }
       setState(() {
-        _error = '$e';
+        _error = friendlyError(e);
         if (e is ApiException && e.statusCode == 401) {
           _phase = SessionPhase.error;
         }
@@ -411,6 +511,18 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
                   textAlign: TextAlign.center,
                   style:
                       const TextStyle(color: Colors.amberAccent, fontSize: 12),
+                ),
+              ),
+            // Гейт скана (ждём точный GPS / cooldown) — информационный
+            // статус, НЕ ошибка: янтарным, без кнопки «Повторить».
+            if (_gate != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  _gate!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      color: Colors.amberAccent, fontSize: 12),
                 ),
               ),
             // Нет разрешения на геолокацию — скан не запустится: подсказка
