@@ -141,7 +141,7 @@ func seedAttestations(t *testing.T, st *mem.Store, n int) {
 		trace := testtee.Walk(sp.Point, 32, 1.5)
 		traceHash := testtee.WalkTraceHash(trace)
 		// Симуляция реальной ходьбы между осколками (анти-телепорт).
-		cc.RememberLocation("player-batch", model.GeoPoint{Lat: trace[0].Lat, Lng: trace[0].Lng}, time.Now().Add(-10*time.Minute))
+		cc.RememberLocation("player-batch", model.GeoPoint{Lat: trace[0].Lat, Lng: trace[0].Lng}, 8, time.Now().Add(-10*time.Minute))
 		proof := chain.Proof(ch.ChallengeID, ch.ChallengeHex, sp.ID+"|"+traceHash)
 		last := trace[len(trace)-1]
 		req := attestation.Request{
@@ -253,7 +253,7 @@ func TestBatcherFullCycle(t *testing.T) {
 	}
 	// Корень пересчитывается из листьев (публичная проверяемость).
 	// Порядок листьев — порядок создания (как в PendingAttestations);
-	// AttestationsByUser возвращает новые первыми → разворачиваем.
+	// AttestationsByUser возвращает новыми первыми → разворачиваем.
 	atts, _ := st.AttestationsByUser("player-batch", 10, 0)
 	var leaves []string
 	for i := len(atts) - 1; i >= 0; i-- {

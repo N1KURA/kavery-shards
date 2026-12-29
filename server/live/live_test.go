@@ -88,7 +88,7 @@ func TestLiveBatchFixation(t *testing.T) {
 		trace := testtee.Walk(sp.Point, 32, 1.5)
 		traceHash := testtee.WalkTraceHash(trace)
 		// Симуляция реальной ходьбы между осколками (анти-телепорт).
-		cc.RememberLocation("player-live", model.GeoPoint{Lat: trace[0].Lat, Lng: trace[0].Lng}, time.Now().Add(-10*time.Minute))
+		cc.RememberLocation("player-live", model.GeoPoint{Lat: trace[0].Lat, Lng: trace[0].Lng}, 8, time.Now().Add(-10*time.Minute))
 		proof := chain.Proof(ch.ChallengeID, ch.ChallengeHex, sp.ID+"|"+traceHash)
 		last := trace[len(trace)-1]
 		req := attestation.Request{
