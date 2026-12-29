@@ -2,6 +2,9 @@
 //   • 12–20 точек (минимум сервера 10) с интервалом 250 мс, окно 2.5–5 с;
 //   • таймер идёт ВСЕГДА (даже если GPS/датчики молчат — точки пишутся от
 //     последней валидной позиции);
+//   • фильтр качества фиксов: accuracy >20 м и скачки >30 м от текущей
+//     позиции обновляют только СВЕЖЕСТЬ, позицию не трогают (полевой баг
+//     eb68f59: шумный фикс портил 4 точки трассы → сервер видел 40 м/с);
 //   • GPS-стрим не дал ни одного фикса за окно ИЛИ замолчал >3 с — ошибка
 //     gps_stale, подача не отправляется. Полевой баг APK (f78a03a): пороги
 //     «1 с / 2 точки подряд» не проходил НИ ОДИН живой телефон — чип GPS
@@ -25,12 +28,15 @@ void _log(String msg) => debugPrint('[trace] $msg');
 
 /// Параметры сбора (ТЗ п.5.1).
 const traceIntervalMs = 250; // шаг таймера
-const traceMinPoints = 12;   // минимум (ТЗ: 12–20, сервер ≥10)
+const traceMinPoints = 12; // минимум (ТЗ: 12–20, сервер ≥10)
 const traceTargetPoints = 16; // цель (окно 3.75 с)
-const traceMaxPoints = 20;   // верхняя граница клиента
+const traceMaxPoints = 20; // верхняя граница клиента
 const traceMinWindowMs = 2500; // минимальная длительность
 const traceMaxWindowMs = 5000; // дедлайн сбора
 const traceMaxStaleMs = 3000; // без свежего GPS-фикса >3 с — ошибка
+const traceMaxFixAccuracyM = 20.0; // фиксы с accuracy хуже позицию не портят
+const traceMaxFixJumpM =
+    30.0; // скачок между фиксами дальше — не обновляем позицию
 
 /// Ошибка сбора трассы (код — на экран подписания, подача НЕ отправляется).
 class TraceException implements Exception {
@@ -51,7 +57,11 @@ class TraceResult {
 }
 
 class SensorTraceCollector {
-  SensorTraceCollector({this.startLat, this.startLng, this.startAccuracyM = 30});
+  SensorTraceCollector({
+    this.startLat,
+    this.startLng,
+    this.startAccuracyM = 30,
+  });
 
   /// Стартовая позиция — последний фикс радара: координаты есть с первого
   /// тика, но радарный фикс не заменяет свежие фиксы GPS-стрима (см. _tick).
@@ -108,26 +118,31 @@ class SensorTraceCollector {
       _accuracy = startAccuracyM;
       _lastFixAt = _t0; // радарный фикс считается стартовой опорой
     }
-    _log('старт: фикс радара=$_hasGpsFix, шаг=$traceIntervalMs мс, '
-        'цель=$traceTargetPoints точек, окно $traceMinWindowMs–$traceMaxWindowMs мс');
+    _log(
+      'старт: фикс радара=$_hasGpsFix, шаг=$traceIntervalMs мс, '
+      'цель=$traceTargetPoints точек, окно $traceMinWindowMs–$traceMaxWindowMs мс',
+    );
 
     // GPS — источник координат.
     try {
       // distanceFilter 0: чип GPS отдаёт ~1 Гц — с фильтром по дистанции
       // стоящий/медленно идущий пользователь не получает событий вовсе.
-      _geoSub = Geolocator.getPositionStream(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          distanceFilter: 0,
-        ),
-      ).listen(
-        _onPosition,
-        onError: (Object e) {
-          _log('GPS-стрим ошибка: $e');
-          _fail(TraceException('gps_unavailable', 'GPS-стрим недоступен: $e'));
-        },
-        cancelOnError: false,
-      );
+      _geoSub =
+          Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 0,
+            ),
+          ).listen(
+            _onPosition,
+            onError: (Object e) {
+              _log('GPS-стрим ошибка: $e');
+              _fail(
+                TraceException('gps_unavailable', 'GPS-стрим недоступен: $e'),
+              );
+            },
+            cancelOnError: false,
+          );
     } catch (e) {
       _log('GPS-стрим не стартовал: $e');
       _fail(TraceException('gps_unavailable', 'GPS не стартовал: $e'));
@@ -137,7 +152,10 @@ class SensorTraceCollector {
     // Датчики — модули (м/с², рад/с, мкТл), ошибки не проглатываются.
     try {
       _accSub = accelerometerEventStream().listen(
-        (e) => _lastAcc = _smooth(_lastAcc, math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z)),
+        (e) => _lastAcc = _smooth(
+          _lastAcc,
+          math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z),
+        ),
         onError: (Object e) {
           _accErr++;
           _log('accelerometer ошибка #$_accErr: $e');
@@ -145,7 +163,10 @@ class SensorTraceCollector {
         cancelOnError: false,
       );
       _gyroSub = gyroscopeEventStream().listen(
-        (e) => _lastGyro = _smooth(_lastGyro, math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z)),
+        (e) => _lastGyro = _smooth(
+          _lastGyro,
+          math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z),
+        ),
         onError: (Object e) {
           _gyroErr++;
           _log('gyroscope ошибка #$_gyroErr: $e');
@@ -153,7 +174,10 @@ class SensorTraceCollector {
         cancelOnError: false,
       );
       _magSub = magnetometerEventStream().listen(
-        (e) => _lastMag = _smooth(_lastMag, math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z)),
+        (e) => _lastMag = _smooth(
+          _lastMag,
+          math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z),
+        ),
         onError: (Object e) {
           _magErr++;
           _log('magnetometer ошибка #$_magErr: $e');
@@ -168,18 +192,41 @@ class SensorTraceCollector {
 
     // Точки пишет ТАЙМЕР (250 мс) — гарантированные t_ms 0,250,500….
     _timer = Timer.periodic(
-        const Duration(milliseconds: traceIntervalMs), (_) => _tick());
+      const Duration(milliseconds: traceIntervalMs),
+      (_) => _tick(),
+    );
   }
 
-  /// GPS-фикс: принимаем всегда (позиция и точность), heading из фикса.
+  /// GPS-фикс: свежесть обновляется ВСЕГДА (чип работает), но позиция —
+  /// только качественная. Фиксы с accuracy хуже [traceMaxFixAccuracyM] и
+  /// телепорт-скачки дальше [traceMaxFixJumpM] от текущей позиции
+  /// отбрасываются (полевой баг eb68f59: один шумный фикс портил 4 точки
+  /// трассы, сервер видел «40 м/с» и ставил флаг impossible_speed; теперь
+  /// сервер и не флагует этот код, а клиент не отправляет мусор).
   void _onPosition(Position p) {
+    _lastFixAt = DateTime.now();
+    _freshFixes++;
+    if (p.accuracy > traceMaxFixAccuracyM) {
+      _log('фикс отброшен: accuracy ±${p.accuracy} м > $traceMaxFixAccuracyM');
+      return;
+    }
+    if (_hasGpsFix) {
+      final jump = Geolocator.distanceBetween(
+        _lat,
+        _lng,
+        p.latitude,
+        p.longitude,
+      );
+      if (jump > traceMaxFixJumpM) {
+        _log('фикс отброшен: скачок ${jump.toStringAsFixed(1)} м');
+        return;
+      }
+    }
     _lat = p.latitude;
     _lng = p.longitude;
     _accuracy = p.accuracy;
     _hasGpsFix = true;
-    _lastFixAt = DateTime.now();
     _lastHeading = p.heading;
-    _freshFixes++;
   }
 
   void _tick() {
@@ -198,38 +245,52 @@ class SensorTraceCollector {
     //     отказ к концу минимального окна (ниже): трасса из одного старого
     //     фикса не является доказательством движения.
     if (!_hasGpsFix) {
-      _fail(TraceException('gps_stale',
-          'нет ни одного GPS-фикса — подача отменена'));
+      _fail(
+        TraceException(
+          'gps_stale',
+          'нет ни одного GPS-фикса — подача отменена',
+        ),
+      );
       return;
     }
     final staleMs = now.difference(_lastFixAt!).inMilliseconds;
     if (_freshFixes > 0 && staleMs > traceMaxStaleMs) {
-      _fail(TraceException('gps_stale',
-          'нет свежего GPS-фикса более $traceMaxStaleMs мс — подача отменена'));
+      _fail(
+        TraceException(
+          'gps_stale',
+          'нет свежего GPS-фикса более $traceMaxStaleMs мс — подача отменена',
+        ),
+      );
       return;
     }
 
     // t_ms — монотонное время от старта сбора, ровно 0, 250, 500…
     // (таймер фиксированный: на устройстве и в тестах шаг одинаковый).
     final t = _points.length * traceIntervalMs;
-    _points.add(TracePoint(
-      tMs: t,
-      lat: _lat,
-      lng: _lng,
-      accuracyM: _accuracy,
-      accM: _lastAcc,
-      gyroM: _lastGyro,
-      magM: _lastMag,
-      headingDeg: _normalizeHeading(_lastHeading),
-    ));
+    _points.add(
+      TracePoint(
+        tMs: t,
+        lat: _lat,
+        lng: _lng,
+        accuracyM: _accuracy,
+        accM: _lastAcc,
+        gyroM: _lastGyro,
+        magM: _lastMag,
+        headingDeg: _normalizeHeading(_lastHeading),
+      ),
+    );
     _onProgress?.call(_points.length);
 
     // Ни одного свежего фикса от GPS-стрима к концу минимального окна —
     // трасса целиком из радарного фикса: завершать нельзя (не доказательство
     // движения), отказ до проверки условия финиша.
     if (_freshFixes == 0 && elapsedMs >= traceMinWindowMs) {
-      _fail(TraceException('gps_stale',
-          'GPS-стрим не дал ни одного фикса за окно сбора (${_points.length} точек) — подача отменена'));
+      _fail(
+        TraceException(
+          'gps_stale',
+          'GPS-стрим не дал ни одного фикса за окно сбора (${_points.length} точек) — подача отменена',
+        ),
+      );
       return;
     }
 
@@ -244,8 +305,12 @@ class SensorTraceCollector {
       if (_points.length >= traceMinPoints) {
         _finish();
       } else {
-        _fail(TraceException('trace_too_short',
-            'за $traceMaxWindowMs мс собрано только ${_points.length} точек (< $traceMinPoints)'));
+        _fail(
+          TraceException(
+            'trace_too_short',
+            'за $traceMaxWindowMs мс собрано только ${_points.length} точек (< $traceMinPoints)',
+          ),
+        );
       }
     }
   }
@@ -259,9 +324,14 @@ class SensorTraceCollector {
     if (_done?.isCompleted ?? true) return;
     _timer?.cancel();
     unawaited(stop());
-    final res = TraceResult(points: List.unmodifiable(_points), traceHash: traceHashOf(_points));
-    _log('финиш: точек=${_points.length}, окно=${_points.last.tMs} мс, '
-        'acc(err=$_accErr) gyro(err=$_gyroErr) mag(err=$_magErr)');
+    final res = TraceResult(
+      points: List.unmodifiable(_points),
+      traceHash: traceHashOf(_points),
+    );
+    _log(
+      'финиш: точек=${_points.length}, окно=${_points.last.tMs} мс, '
+      'acc(err=$_accErr) gyro(err=$_gyroErr) mag(err=$_magErr)',
+    );
     _done!.complete(res);
   }
 
