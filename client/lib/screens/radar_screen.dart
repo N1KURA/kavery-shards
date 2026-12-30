@@ -162,11 +162,22 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
   }
 
   /// Геопоток: ошибки (нет разрешения/плагина) не роняют радар.
+  ///
+  /// distanceFilter 0 — не «лишние» фиксы, а РАЗБЛОКИРОВКА всего приложения:
+  /// geolocator_platform_interface кэширует позиционный стрим и на ЛЮБОЙ
+  /// последующий getPositionStream отдаёт тот же broadcast-стрим с
+  /// настройками ПЕРВОГО вызова (радар стартует первым — этот вызов и
+  /// закрепляет фильтр нативно). С filter 5 события приходили только при
+  /// перемещении ≥5 м: стоящий/крадущийся у осколка игрок не получал ни
+  /// одного фикса за окно сбора → gps_stale → «Нет сигнала GPS» на
+  /// «Подписании» (полевой лог 30.12, 17:38–17:39), и карта молчала на
+  /// месте (её старый комментарий «второй параллельный поток может
+  /// молчать» — то же следствие). С 0 все экраны получают ~1 Гц.
   void _startGeo() {
     _geo?.cancel();
     _geo = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high, distanceFilter: 5),
+          accuracy: LocationAccuracy.high, distanceFilter: 0),
     ).listen(
       (p) {
         _me = p;

@@ -188,11 +188,12 @@ class _MapScreenState extends State<MapScreen>
       }
     }).catchError((_) {/* нет последней позиции — ждём поток/точечный */});
     // Точечный запрос СРАЗУ: не полагаемся на первое срабатывание потока
-    // (второй параллельный поток может молчать, пока радар держит свой).
+    // (общий стрим радара — см. radar_screen._startGeo: geolocator кэширует
+    // настройки ПЕРВОГО вызова, у радара теперь distanceFilter 0).
     _requestFresh();
     _geo = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high, distanceFilter: 5),
+          accuracy: LocationAccuracy.high, distanceFilter: 0),
     ).listen(
       (p) {
         if (mounted) {
