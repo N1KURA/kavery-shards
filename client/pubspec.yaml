@@ -32,6 +32,14 @@ dependency_overrides:
   # 2.2.x работает через платформенные каналы и собирается без NDK.
   path_provider_android: 2.2.10
 
+  # shared_preferences_android >= 2.5.0 тоже тянет jni (CMake/NDK) —
+  # нарушает ограничение сборки ТЗ «без NDK/jni» (полевой случай 31.12:
+  # сборка без NDK падала на externalNativeBuild). 2.4.28 — последний
+  # без jni, платформенные каналы; shared_preferences 2.4.0 —
+  # современник 2.4.28 (контракт platform-interface совпадает).
+  shared_preferences_android: 2.4.28
+  shared_preferences: 2.4.0
+
   # Push (ТЗ 4.2, FCM/APNs): раскомментируйте после google-services.json
   # (Android) / GoogleService-Info.plist (iOS) и пропишите инициализацию
   # в main.dart; MVP-1 доставляет события через WebSocket.
