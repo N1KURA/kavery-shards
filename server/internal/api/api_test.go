@@ -407,6 +407,60 @@ func TestE2EPlayerJourney(t *testing.T) {
 	_ = wsURL // подключение проверяется в ws-тесте пакета ws
 }
 
+// Полевой случай 31.12 (12:24 MSK): журнал VPS показывал «POST /attestations
+// 422 100ms» БЕЗ причины — код отказа видел только клиент. Хендлер обязан
+// писать [attestation] reject со статусом, машиночитаемым кодом
+// (trace_too_short/no_movement/too_far/…) и uid_hash (ТЗ п.7: user_id в
+// общий журнал не пишется).
+func TestAttestRejectLogging(t *testing.T) {
+	srv, st, _, ca := newServer(t)
+	base := srv.URL
+	s := registerWithTEE(t, base, ca, "3f2504e0-4f89-41d3-9a0c-0305e82c3304")
+	resp, out := scanWithProof(t, base, s.token, ca, 55.75, 37.61)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("scan: %d %v", resp.StatusCode, out)
+	}
+	spID, _ := out["id"].(string)
+	spObj, _ := st.SpawnByID(spID)
+
+	// Захват журнала на время подачи (все [http]/[attestation]/[anticheat]
+	// строки запроса попадают в буфер).
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+
+	// 5 точек → 422 trace_too_short; причина обязана попасть в журнал.
+	_, chOut := postJSON(t, base+"/api/v1/attestations/challenge", s.token, map[string]any{"spawn_id": spID})
+	chID, _ := chOut["challenge_id"].(string)
+	chHex, _ := chOut["challenge_hex"].(string)
+	chBytes, _ := hex.DecodeString(chHex)
+	chain := ca.Issue(testtee.Options{Challenge: chBytes})
+	trace := testtee.Walk(spObj.Point, 32, 1.5)[:5]
+	hash := testtee.WalkTraceHash(trace)
+	proof := chain.Proof(chID, chHex, spID+"|"+hash)
+	last := trace[len(trace)-1]
+	resp, out = postJSON(t, base+"/api/v1/attestations", s.token, map[string]any{
+		"spawn_id": spID, "timestamp": time.Now().UnixMilli(),
+		"point":        map[string]any{"lat": last.Lat, "lng": last.Lng},
+		"challenge_id": chID, "device_attestation": proof,
+		"sensor_trace": trace, "trace_hash": hash,
+	})
+	log.SetOutput(prev)
+	if resp.StatusCode != 422 || errCode(out) != "trace_too_short" {
+		t.Fatalf("5 точек: %d %v", resp.StatusCode, out)
+	}
+	for _, want := range []string{
+		"[attestation] reject",
+		"status=422",
+		"code=trace_too_short",
+		"uid_hash=" + anticheat.UIDHash(s.uid),
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("в журнале нет %q:\n%s", want, buf.String())
+		}
+	}
+}
+
 // Финальный список п.7: журнал запросов содержит метод/путь/статус,
 // но НЕ содержит координат (query срезается) и не пишется для /health.
 func TestRequestLoggerPrivacy(t *testing.T) {

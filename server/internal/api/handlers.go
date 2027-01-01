@@ -5,12 +5,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"shards/internal/anticheat"
 	"shards/internal/attestation"
 	"shards/internal/challenge"
 	"shards/internal/geo"
@@ -659,6 +661,14 @@ func (d *Deps) attest(w http.ResponseWriter, r *http.Request, userID string) {
 	if err != nil {
 		d.Metrics.inc("att_rej")
 		// Флаги malicious-причин проставлены внутри Submit.
+		// Полевой лог 31.12 (12:24 MSK): в access-логе виден только
+		// «POST /attestations 422 100ms» — без причины не понять, что
+		// отклонено (gps-гейт/no_movement/too_far/…). Пишем код отказа
+		// явно; user_id заменён uid_hash (ТЗ п.7), координат в текстах
+		// ошибок tracecheck нет — только расстояния/точность/скорости.
+		log.Printf("[attestation] reject: status=%d code=%s uid_hash=%s ip=%s: %s",
+			attestation.HTTPStatus(err), attestation.CodeOf(err),
+			anticheat.UIDHash(userID), ip, err.Error())
 		writeAttErr(w, err)
 		return
 	}

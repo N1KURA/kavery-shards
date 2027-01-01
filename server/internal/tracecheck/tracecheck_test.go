@@ -46,6 +46,73 @@ func spawnPoint() model.GeoPoint { return model.GeoPoint{Lat: 55.0002, Lng: 55.0
 // 20 точек × 250 мс (4.75 с), v=1.5 → путь 7.1 м, финал ~24.9 м от осколка.
 func validWalk() []model.SensorSample { return walkTrace(20, 32, 1.5, 250) }
 
+// realGpsTrace — трасса ровно той формы, какую пишет клиент
+// (sensor_trace.dart) на живом телефоне: точки-сэмплы каждые 250 мс
+// (таймер), координаты в сэмпле — ПОСЛЕДНИЙ GPS-фикс (1 Гц, с паузами
+// 1–2 с между фиксами), accuracy — точность фикса (6–20 м), датчики —
+// сглаженные модули с живым разбросом. Фиксы приходят в моменты fixTimesMS,
+// между ними сэмплы несут прежнюю позицию — «ступеньки», а не плавный ход.
+func realGpsTrace(n int, startM, vMS float64, fixTimesMS []int64, fixAcc []float64) []model.SensorSample {
+	spawn := spawnPoint()
+	lat := func(m float64) float64 { return spawn.Lat - m/111320.0 } // старт южнее, движение к осколку (на север)
+	trace := make([]model.SensorSample, 0, n)
+	var phase float64
+	fixIdx := 0
+	for i := 0; i < n; i++ {
+		t := int64(i) * 250
+		for fixIdx+1 < len(fixTimesMS) && t >= fixTimesMS[fixIdx+1] {
+			fixIdx++
+		}
+		moved := vMS * float64(fixTimesMS[fixIdx]) / 1000.0
+		acc := fixAcc[fixIdx%len(fixAcc)]
+		phase += 1.1
+		trace = append(trace, model.SensorSample{
+			TMS:        t,
+			Lat:        lat(startM - moved),
+			Lng:        spawn.Lng,
+			AccuracyM:  acc,
+			AccM:       9.8 + 1.2*math.Sin(phase) + rand.Float64()*0.4 - 0.2,
+			GyroM:      0.05 + rand.Float64()*0.08,
+			MagM:       47 + rand.Float64()*3,
+			HeadingDeg: 5 + rand.Float64()*10,
+		})
+	}
+	return trace
+}
+
+// TestRealisticOneHzGpsWalk — полевой случай 31.12 (12:24 MSK): реальная
+// трасса с GPS 1 Гц и паузами 1–2 с между фиксами, accuracy 6–20 м обязана
+// проходить. Клиент пишет сэмплы 250 мс, но позицию меняет только при
+// свежем фиксе: при паузах ступеньки редкие и «путь» короткий (31.12: путь
+// 3.9 м при MinPathM=5 → 422 no_movement на живой ходьбе — POST
+// /attestations 422 без [anticheat]-строки).
+func TestRealisticOneHzGpsWalk(t *testing.T) {
+	cases := []struct {
+		name     string
+		n        int
+		startM   float64
+		vMS      float64
+		fixTimes []int64
+		acc      []float64
+	}{
+		// 16 точек (4 с), фиксы 1 Гц с паузами 1.2 и 1.7 с.
+		{"16 точек, паузы 1.2/1.7 с", 16, 28, 1.4, []int64{0, 1200, 2900, 3500},
+			[]float64{8, 14, 20, 6}},
+		// 12 точек (2.75 с), фиксы через 2 с — минимум ТЗ.
+		{"12 точек, пауза 2 с", 12, 27, 1.3, []int64{0, 2000},
+			[]float64{12, 18}},
+		// 16 точек, фиксы с точностью 18–20 м (плохой, но живой GPS).
+		{"16 точек, accuracy 18–20", 16, 28, 1.5, []int64{0, 1100, 1800, 3600},
+			[]float64{18, 19, 20, 20}},
+	}
+	for _, c := range cases {
+		tr := realGpsTrace(c.n, c.startM, c.vMS, c.fixTimes, c.acc)
+		if err := Validate(Input{Trace: tr, Spawn: spawnPoint()}); err != nil {
+			t.Fatalf("%s: реальная трасса отклонена: %v", c.name, err)
+		}
+	}
+}
+
 func TestValidWalk(t *testing.T) {
 	// ТЗ п.11.5: 12–20 точек, скорость 1.2–2.0 м/с, путь ≥5 м, финал ≤30 м,
 	// живые датчики → валидно. Старт подбираем так, чтобы финал ≤30 м.
@@ -280,7 +347,7 @@ func noisyRealWalk() []model.SensorSample {
 	t := int64(0)
 	for fi := 0; len(tr) < 20; fi++ {
 		progress := 2.0 * float64(t) / 1000.0 // пешеход 2 м/с
-		lat := spawn.Lat - (40.0 - progress + offsets[fi])/111320.0
+		lat := spawn.Lat - (40.0-progress+offsets[fi])/111320.0
 		for k := 0; k < 4 && len(tr) < 20; k++ {
 			tr = append(tr, model.SensorSample{
 				TMS:        t + int64(k)*250,
