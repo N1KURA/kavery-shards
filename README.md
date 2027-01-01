@@ -116,6 +116,11 @@ TEE-парсер) и `flutter test` (trace_hash-контракт, TEE-канал
 user_id), без координат и device_id — прежнее правило сохранено:
 `[anticheat] flag: uid_hash=1a2b3c4d reason=mock_location flags=1`.
 
+Отказ аттестации пишется отдельной строкой со статусом и машиночитаемым
+кодом причины (полевой случай 31.12: в access-логе был виден только
+«POST /attestations 422 100ms» без причины):
+`[attestation] reject: status=422 code=no_movement uid_hash=1a2b3c4d ip=…: no_movement: суммарный путь 4.89 м < 2`.
+
 ---
 
 ## Что сделано (по разделам ТЗ)

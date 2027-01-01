@@ -44,6 +44,7 @@ import 'package:latlong2/latlong.dart'; // LatLng — flutter_map его не р
 
 import '../models.dart';
 import '../services/compass_service.dart';
+import '../services/gps_service.dart';
 import '../services/radar_geometry.dart';
 
 const double _tile = 256.0;
@@ -187,14 +188,13 @@ class _MapScreenState extends State<MapScreen>
         setState(() => _me = p);
       }
     }).catchError((_) {/* нет последней позиции — ждём поток/точечный */});
-    // Точечный запрос СРАЗУ: не полагаемся на первое срабатывание потока
-    // (общий стрим радара — см. radar_screen._startGeo: geolocator кэширует
-    // настройки ПЕРВОГО вызова, у радара теперь distanceFilter 0).
+    // Точечный запрос СРАЗУ: не полагаемся на первое срабатывание потока.
     _requestFresh();
-    _geo = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high, distanceFilter: 0),
-    ).listen(
+    // Общий стрим приложения (services/gps_service.dart, полевой баг 31.12):
+    // карта больше не заводит собственную подписку geolocator — отписка при
+    // dispose не снимает нативный сервис, подписание под картой продолжает
+    // получать фиксы.
+    _geo = GpsService.instance.stream.listen(
       (p) {
         if (mounted) {
           setState(() => _me = p);

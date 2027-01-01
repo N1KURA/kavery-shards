@@ -11,6 +11,17 @@
 //     отдаёт фиксы ~1 Гц, с дистанционным фильтром паузы между событиями
 //     при ходьбе 1–1.5 с, поэтому сбор умирал на 3-й точке (gps_stale →
 //     «Нет сигнала GPS») при работающем GPS;
+//   • финиш требует свежий фикс (≤1.25 с назад, traceMaxFixGapTicks):
+//     «5 точек, потом тишина» не завершается успехом на мёртвом хвосте —
+//     пауза 3 с дорастает до gps_stale (тест-спецификация полевого случая
+//     31.12), а паузы 1–2 с просто откладывают финиш на следующий фикс;
+//   • собственная подписка geolocator УБРАНА: поток берётся из общего
+//     стрима приложения (services/gps_service.dart). Полевой баг 31.12
+//     (12:24 MSK): подписка/отписка сборщика на каждом заходе в подписание
+//     снимала нативный сервис (кэш стрима в geolocator_platform_interface
+//     живёт только пока есть слушатели), перезапуск 2–5 с не успевал за
+//     окно 2.5 с — все повторные попытки умирали gps_stale без единой
+//     подачи (challenges 12:24:45/51/56/12:25:01, POST /attestations нет);
 //   • mock-локация/отсутствие датчиков — отмена, никакого trace_incomplete
 //     (путь к награде удалён полностью, ТЗ п.3);
 //   • каждая точка: {t_ms, lat, lng, accuracy_m, acc_m, gyro_m, mag_m,
@@ -23,6 +34,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 
 import '../models.dart';
+import 'gps_service.dart';
 
 void _log(String msg) => debugPrint('[trace] $msg');
 
@@ -34,6 +46,14 @@ const traceMaxPoints = 20; // верхняя граница клиента
 const traceMinWindowMs = 2500; // минимальная длительность
 const traceMaxWindowMs = 5000; // дедлайн сбора
 const traceMaxStaleMs = 3000; // без свежего GPS-фикса >3 с — ошибка
+// Финиш допускается только когда последний свежий фикс пришёл не позже 5
+// тиков (1.25 с) назад. Паузы 1–2 с между фиксами (GPS 1 Гц + дистанционный
+// фильтр) это не ломают: финиш просто откладывается до следующего фикса
+// (+1–2 точки, окно остаётся в пределах дедлайна). Зато «5 точек, потом
+// тишина» (полевой случай 31.12) не завершается успехом на «мёртвом
+// хвосте» из переносимой позиции — тишина дорастает до 3 с → gps_stale с
+// понятной ошибкой вместо подачи недоказуемой трассы.
+const traceMaxFixGapTicks = 5;
 const traceMaxFixAccuracyM = 20.0; // фиксы с accuracy хуже позицию не портят
 const traceMaxFixJumpM =
     30.0; // скачок между фиксами дальше — не обновляем позицию
@@ -61,13 +81,26 @@ class SensorTraceCollector {
     this.startLat,
     this.startLng,
     this.startAccuracyM = 30,
-  });
+    Stream<Position>? positions,
+    DateTime Function()? now,
+  })  : _positions = positions,
+        _clock = now ?? DateTime.now;
 
   /// Стартовая позиция — последний фикс радара: координаты есть с первого
   /// тика, но радарный фикс не заменяет свежие фиксы GPS-стрима (см. _tick).
   final double? startLat;
   final double? startLng;
   final double startAccuracyM;
+
+  /// Поток фиксов. По умолчанию — общий стрим приложения
+  /// (services/gps_service.dart): сборщик НЕ создаёт собственную подписку
+  /// geolocator (полевой баг 31.12: подписка/отписка сборщика на каждом
+  /// заходе в подписание снимала нативный сервис — «Нет сигнала GPS» на
+  /// повторных попытках). Явный поток — для тестов.
+  final Stream<Position>? _positions;
+
+  /// Часы (тесты: «5 точек → пауза 3 с» двигают фейковое время).
+  final DateTime Function() _clock;
 
   final List<TracePoint> _points = [];
   // Последние значения датчиков (модули, как ждёт сервер: |a|≈9.8, |ω|, |B|).
@@ -82,6 +115,8 @@ class SensorTraceCollector {
   bool _hasGpsFix = false;
   DateTime? _lastFixAt;
   int _freshFixes = 0; // фиксы, полученные от GPS-стрима за этот сбор
+  // Число точек на момент последнего свежего фикса (для gap-гейта финиша).
+  int _freshFixTick = -100000;
 
   int _accErr = 0, _gyroErr = 0, _magErr = 0;
   DateTime? _t0;
@@ -109,7 +144,7 @@ class SensorTraceCollector {
 
   void _start() {
     _points.clear();
-    _t0 = DateTime.now();
+    _t0 = _clock();
     _done = Completer<TraceResult>();
     _hasGpsFix = startLat != null && startLng != null;
     if (_hasGpsFix) {
@@ -123,23 +158,16 @@ class SensorTraceCollector {
       'цель=$traceTargetPoints точек, окно $traceMinWindowMs–$traceMaxWindowMs мс',
     );
 
-    // GPS — источник координат.
+    // GPS — источник координат: общий стрим приложения (собственной
+    // подписки geolocator больше нет — см. gps_service.dart). Ошибка
+    // стрима НЕ убивает сбор: общий сервис живёт и восстанавливается, а
+    // гейтом качества остаётся проверка свежести фикса (stale 3 с) ниже.
     try {
-      // distanceFilter 0: чип GPS отдаёт ~1 Гц — с фильтром по дистанции
-      // стоящий/медленно идущий пользователь не получает событий вовсе.
       _geoSub =
-          Geolocator.getPositionStream(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.high,
-              distanceFilter: 0,
-            ),
-          ).listen(
+          (_positions ?? GpsService.instance.stream).listen(
             _onPosition,
             onError: (Object e) {
-              _log('GPS-стрим ошибка: $e');
-              _fail(
-                TraceException('gps_unavailable', 'GPS-стрим недоступен: $e'),
-              );
+              _log('GPS-стрим ошибка (сбор продолжается): $e');
             },
             cancelOnError: false,
           );
@@ -204,8 +232,9 @@ class SensorTraceCollector {
   /// трассы, сервер видел «40 м/с» и ставил флаг impossible_speed; теперь
   /// сервер и не флагует этот код, а клиент не отправляет мусор).
   void _onPosition(Position p) {
-    _lastFixAt = DateTime.now();
+    _lastFixAt = _clock();
     _freshFixes++;
+    _freshFixTick = _points.length;
     if (p.accuracy > traceMaxFixAccuracyM) {
       _log('фикс отброшен: accuracy ±${p.accuracy} м > $traceMaxFixAccuracyM');
       return;
@@ -231,7 +260,7 @@ class SensorTraceCollector {
 
   void _tick() {
     if (_done?.isCompleted ?? true) return;
-    final now = DateTime.now();
+    final now = _clock();
     // Окно сбора считаем по тикам (points × 250 мс), а не по DateTime.now():
     // таймер — источник шага трассы, t_ms точек и длительность окна всегда
     // согласованы; wall-clock в widget-тестах не двигается (фейковые часы),
@@ -294,9 +323,15 @@ class SensorTraceCollector {
       return;
     }
 
-    // Стоп: цель достигнута ИЛИ окно ≥ минимального и точек ≥ минимума.
-    if (_points.length >= traceTargetPoints ||
-        (_points.length >= traceMinPoints && elapsedMs >= traceMinWindowMs)) {
+    // Стоп: цель достигнута ИЛИ окно ≥ минимального и точек ≥ минимума —
+    // при СВЕЖЕМ фиксе (см. traceMaxFixGapTicks): финал трассы обязан нести
+    // позицию, которую чип ещё обновляет. Паузы 1–2 с между фиксами лишь
+    // откладывают финиш до следующего фикса; тишина >3 с ловится stale-
+    // проверкой выше → gps_stale.
+    final fixGapTicks = _points.length - _freshFixTick;
+    final pointsReady = _points.length >= traceTargetPoints ||
+        (_points.length >= traceMinPoints && elapsedMs >= traceMinWindowMs);
+    if (pointsReady && fixGapTicks <= traceMaxFixGapTicks) {
       _finish();
       return;
     }

@@ -18,6 +18,7 @@ import 'package:geolocator/geolocator.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../services/device_attestation.dart';
+import '../services/gps_service.dart';
 import '../services/sensor_trace.dart';
 
 class SigningScreen extends StatefulWidget {
@@ -65,22 +66,36 @@ class _SigningScreenState extends State<SigningScreen> {
   /// Ждём точный GPS-фикс (≤[traceMaxFixAccuracyM] м), максимум 45 с.
   /// Последний известный фикс — мгновенный старт, если он свежий и точный;
   /// иначе стрим с живым прогрессом «сейчас ±N м» в статусе.
+  ///
+  /// Стрим берётся ТОЛЬКО из общего сервиса (GpsService): собственная
+  /// подписка getPositionStream здесь была одной из причин полевого бага
+  /// 31.12 — её отписка (finally) после точного фикса снимала нативный
+  /// сервис, и сборщик трассы, стартовав следом, не получал ни одного
+  /// фикса за окно (gps_stale → «Нет сигнала GPS» на повторных попытках).
   Future<Position> _waitForAccurateFix() async {
+    // Самый свежий фикс общего стрима — мгновенный старт.
+    final gps = GpsService.instance;
+    final last = gps.lastPosition;
+    final lastAt = gps.lastAt;
+    if (last != null &&
+        lastAt != null &&
+        last.accuracy <= traceMaxFixAccuracyM &&
+        DateTime.now().difference(lastAt).inMinutes < 2) {
+      return last;
+    }
+    // Платформенный «последний известный» — запасной мгновенный старт.
     try {
-      final last = await Geolocator.getLastKnownPosition();
-      if (last != null &&
-          last.accuracy <= traceMaxFixAccuracyM &&
-          DateTime.now().difference(last.timestamp).inMinutes < 2) {
-        return last;
+      final known = await Geolocator.getLastKnownPosition();
+      if (known != null &&
+          known.accuracy <= traceMaxFixAccuracyM &&
+          DateTime.now().difference(known.timestamp).inMinutes < 2) {
+        return known;
       }
-    } catch (_) {/* нет последней позиции — ждём стрим */}
+    } catch (_) {/* нет последней позиции — ждём общий стрим */}
     final completer = Completer<Position>();
     StreamSubscription<Position>? sub;
     Timer? timeout;
-    sub = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high, distanceFilter: 0),
-    ).listen((p) {
+    sub = gps.stream.listen((p) {
       if (completer.isCompleted) return;
       if (p.accuracy <= traceMaxFixAccuracyM) {
         completer.complete(p);

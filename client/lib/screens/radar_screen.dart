@@ -35,6 +35,7 @@ import '../main.dart';
 import '../services/api_client.dart';
 import '../services/compass_service.dart';
 import '../services/device_attestation.dart';
+import '../services/gps_service.dart';
 import '../services/radar_geometry.dart';
 import '../models.dart';
 import 'map_screen.dart';
@@ -163,22 +164,17 @@ class _RadarScreenState extends State<RadarScreen> with WidgetsBindingObserver {
 
   /// Геопоток: ошибки (нет разрешения/плагина) не роняют радар.
   ///
-  /// distanceFilter 0 — не «лишние» фиксы, а РАЗБЛОКИРОВКА всего приложения:
-  /// geolocator_platform_interface кэширует позиционный стрим и на ЛЮБОЙ
-  /// последующий getPositionStream отдаёт тот же broadcast-стрим с
-  /// настройками ПЕРВОГО вызова (радар стартует первым — этот вызов и
-  /// закрепляет фильтр нативно). С filter 5 события приходили только при
-  /// перемещении ≥5 м: стоящий/крадущийся у осколка игрок не получал ни
-  /// одного фикса за окно сбора → gps_stale → «Нет сигнала GPS» на
-  /// «Подписании» (полевой лог 30.12, 17:38–17:39), и карта молчала на
-  /// месте (её старый комментарий «второй параллельный поток может
-  /// молчать» — то же следствие). С 0 все экраны получают ~1 Гц.
+  /// Стрим берётся из общего сервиса приложения (services/gps_service.dart,
+  /// полевой баг 31.12): его единственная нативная подписка никогда не
+  /// отменяется, поэтому навигация «радар → подписание → снова радар» не
+  /// снимает локационный сервис. Настройки канала (high + distanceFilter 0)
+  /// зафиксированы в сервисе — история с «кэшем настроек первого вызова»
+  /// (30.12: filter 5 у радара молчал для стоящего игрока) закрыта одним
+  /// вызовом навсегда. Отписка экрана ниже отменяет только ЛОКАЛЬНОЕ
+  /// прослушивание broadcast-потока, нативную подписку не трогает.
   void _startGeo() {
     _geo?.cancel();
-    _geo = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high, distanceFilter: 0),
-    ).listen(
+    _geo = GpsService.instance.stream.listen(
       (p) {
         _me = p;
         _recalcTarget();
